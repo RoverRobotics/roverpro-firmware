@@ -1,0 +1,113 @@
+/*
+ * fw_params.h -- bounded firmware parameter table (20004)
+ *
+ * Every parameter is a uint16 with a default, a minimum and a maximum that
+ * the firmware enforces.  All maxima are < 0x8000 so a value can never be
+ * read as "unsupported".  Values are RAM-only until an armed save writes the
+ * table, a layout word and a CRC-16 into DEE bank 1.
+ *
+ * Host protocol (7-byte frame FD L R F cmd val cs, L = R = F = 125):
+ *   241 id    select parameter id
+ *   242 hi    value bits 15..8
+ *   243 lo    value bits 7..0 -> written if the three frames were consecutive
+ *   244 0xA5  x3 identical frames: save table to DEE
+ *   245 0x5A  x3 identical frames: RAM table <- defaults (not saved)
+ * Readback with cmd 10: see fwp_register() and docs/parameters.md.
+ */
+#ifndef FW_PARAMS_H
+#define FW_PARAMS_H
+
+#include <stdint.h>
+
+enum {
+  FWP_KP = 0,        /* 1e-4 duty/ERPM                 */
+  FWP_KI,            /* 1e-3 duty/(ERPM*s)             */
+  FWP_KS_L,          /* 0.1 duty, forward              */
+  FWP_KS_R,          /* 0.1 duty, forward              */
+  FWP_KV_L,          /* 1e-5 duty/ERPM                 */
+  FWP_KV_R,
+  FWP_I_MAX,         /* duty                           */
+  FWP_U_MAX,         /* duty                           */
+  FWP_MEAS_ALPHA,    /* 1/1000, 0 = unfiltered         */
+  FWP_SP_ACCEL,      /* ERPM/s, 0 = off                */
+  FWP_SP_DECEL,      /* ERPM/s, 0 = off                */
+  FWP_SP_SCALE,      /* 0.1 ERPM per host byte step    */
+  FWP_WATCHDOG_MS,   /* ms                             */
+  FWP_TACH_STALE_MS, /* ms                             */
+  FWP_TACH_FAULT_MS, /* ms                             */
+  FWP_TACH_FAULT_U,  /* duty                           */
+  FWP_ILIM_L,        /* motor current ADC counts, 0 = off */
+  FWP_ILIM_R,
+  FWP_BAT_OC_TRIP,   /* battery-side current ADC counts */
+  FWP_FLIPPER_MIN,   /* flipper effort (duty), 0 = off  */
+  FWP_LOWV_WARN,     /* cell voltage ADC counts, 0 = off */
+  FWP_KS_L_REV,      /* 0.1 duty, reverse              */
+  FWP_KS_R_REV,      /* 0.1 duty, reverse              */
+  FWP_COUNT
+};
+
+#define FWP_LAYOUT_VERSION   1u
+#define FWP_LAYOUT_WORD      ((FWP_LAYOUT_VERSION << 8) | FWP_COUNT)
+#define FWP_EE_BASE          255u   /* DEE bank 1; bank 0 holds the flipper offset */
+
+#define FWP_CMD_SELECT       241u
+#define FWP_CMD_HI           242u
+#define FWP_CMD_LO           243u
+#define FWP_CMD_SAVE         244u
+#define FWP_SAVE_KEY         0xA5u
+#define FWP_CMD_DEFAULTS     245u
+#define FWP_DEFAULTS_KEY     0x5Au
+
+/* reg 106 low byte: result of the last write sequence */
+#define FWP_W_NONE           0u
+#define FWP_W_OK             1u
+#define FWP_W_BAD_ID         2u
+#define FWP_W_RANGE          3u
+#define FWP_W_ABORTED        4u   /* hi received, then a different frame */
+#define FWP_W_NOT_NEUTRAL    5u
+#define FWP_W_BUSY           6u
+
+/* reg 104 PARAM_STATUS */
+#define FWP_S_LOADED         0x0001u  /* table came from DEE at boot */
+#define FWP_S_NO_TABLE       0x0002u  /* nothing stored: defaults    */
+#define FWP_S_CRC_FAIL       0x0004u  /* stored CRC wrong: defaults  */
+#define FWP_S_LAYOUT_FAIL    0x0008u  /* other layout: defaults      */
+#define FWP_S_RANGE_FAIL     0x0010u  /* stored value out of bounds: defaults */
+#define FWP_S_DIRTY          0x0020u  /* RAM differs from the stored table */
+#define FWP_S_SAVE_FAIL      0x0040u  /* last save failed            */
+#define FWP_S_FALLBACK       (FWP_S_CRC_FAIL | FWP_S_LAYOUT_FAIL | FWP_S_RANGE_FAIL)
+
+/* reg 138 low byte: last save result */
+#define FWP_SAVE_NONE        0u
+#define FWP_SAVE_OK          1u
+#define FWP_SAVE_WRITE_ERR   2u
+#define FWP_SAVE_VERIFY_ERR  3u
+
+typedef struct { uint16_t def, min, max; } fwp_meta_t;
+
+extern uint16_t fwp_val[FWP_COUNT];
+extern const fwp_meta_t fwp_meta[FWP_COUNT];
+extern uint16_t fwp_status;
+
+/* main loop */
+void     fwp_defaults(void);
+uint8_t  fwp_set(uint8_t id, uint16_t v);
+void     fwp_load(void);
+uint8_t  fwp_save(void);
+uint8_t  fwp_service(void);          /* returns 1 when values changed */
+uint16_t fwp_crc16(uint16_t crc, uint16_t word);
+
+/* UART RX ISR */
+void     fwp_link_frame(uint8_t cmd, uint8_t val, int motors_neutral);
+void     fwp_link_abort(void);
+void     fwp_request_save(void);
+void     fwp_request_defaults(void);
+
+/* reply builder (ADC ISR): *handled = 0 if reg is not a parameter register */
+uint16_t fwp_register(uint8_t reg, uint8_t *handled);
+
+/* storage hooks, provided by the platform (DEE on the robot, a fake on the host) */
+uint16_t fwp_ee_read(uint16_t addr);
+uint8_t  fwp_ee_write(uint16_t val, uint16_t addr);
+
+#endif

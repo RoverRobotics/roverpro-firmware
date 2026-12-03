@@ -311,6 +311,18 @@ unsigned int IC_period(const kICModule module) {
   return periods[module];
 }
 
+// 20004: stale timeout as a runtime parameter (main loop only, like
+// IC_UpdatePeriods, so the 32-bit store does not race).
+void IC_SetTimeout(const kICModule module, const uint16_t timeout) {
+  timeouts[module] = timeout;
+}
+
+// 20004: Timer4 ticks since the last edge (reset by IC_UpdatePeriods when it
+// sees edge_seen[]). Main loop only.
+uint32_t IC_since_edge_t4(const kICModule module) {
+  return elapsed_times[module];
+}
+
 int MotorDirection(int Channel){
   return measuredMotorDirection[Channel];
 }

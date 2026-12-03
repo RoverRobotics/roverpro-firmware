@@ -40,7 +40,7 @@
     | (FW_HASH_IS_CONTENT ? FW_BUILD_FLAG_CONTENT_HASH : 0u))
 
 /* BuildNO values that must never be produced again (field ambiguity). */
-#if (FW_BUILD_NO == 10009u) || (FW_BUILD_NO == 20001u) || (FW_BUILD_NO == 20002u) || (FW_BUILD_NO >= 32768u)
+#if (FW_BUILD_NO == 10009u) || (FW_BUILD_NO == 20001u) || (FW_BUILD_NO == 20002u) || (FW_BUILD_NO == 20003u) || (FW_BUILD_NO >= 32768u)
 #error "FW_BUILD_NO is reserved or >= 32768 (driver reads it as int16)"
 #endif
 
@@ -63,10 +63,24 @@
 #define CAP_CLOSED_LOOP_CMD     (1u << 11) /* cmd 240 val 1 can enter closed-loop mode    */
 #define CAP_DIAG_COUNTERS       (1u << 12) /* regs 94/96/98 implemented                   */
 #define CAP_SOC_A_VALID         (1u << 13) /* reg 34 carries a real SMBus SOC             */
+#define CAP_EXT_CAPS            (1u << 14) /* reg 100 CAPABILITIES2 implemented           */
+/* reg 84 is built at run time (fw_capabilities()): bit 6 is cleared when the
+ * tach stale timeout parameter is not 250 ms, bit 14 is always set. */
 
 #define FW_CAPABILITIES ( CAP_UNKNOWN_REG_8000 | CAP_REJECT_GT250 | CAP_REJECT_ALL_ZERO \
     | CAP_UART_RECOVERY | CAP_ARMED_COMMANDS | CAP_CAL_NO_HANG | CAP_TACH_TIMEOUT_250MS \
     | CAP_RPM_HALF_SCALE | CAP_TACH_ALL_EDGES | CAP_ID_REGS | CAP_CLOSED_LOOP_CMD \
     | CAP_DIAG_COUNTERS )
+
+/* reg 100 CAPABILITIES2 (bit 15 never set) */
+#define CAP2_PARAM_TABLE        (1u << 0)  /* cmds 241..245, regs 102..108, 138..146, 160.. */
+#define CAP2_CLOSED_LOOP_V2     (1u << 1)  /* cmd 240 val 1 = FF + PI per side, ERPM setpoint */
+#define CAP2_LOOP_TELEMETRY     (1u << 2)  /* regs 110..136                               */
+#define CAP2_PARAM_SAVE         (1u << 3)  /* armed save to DEE, CRC-checked load at boot  */
+#define CAP2_FLIPPER_MIN        (1u << 4)  /* flipper minimum effort parameter            */
+#define CAP2_LOWV_STATUS        (1u << 5)  /* low-voltage warning bit (no actuation)      */
+
+#define FW_CAPABILITIES2 ( CAP2_PARAM_TABLE | CAP2_CLOSED_LOOP_V2 | CAP2_LOOP_TELEMETRY \
+    | CAP2_PARAM_SAVE | CAP2_FLIPPER_MIN | CAP2_LOWV_STATUS )
 
 #endif /* FW_VERSION_H */

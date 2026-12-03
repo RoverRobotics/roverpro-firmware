@@ -1,0 +1,298 @@
+/*
+ * fw_params.c -- see fw_params.h.  No hardware access; storage goes through
+ * fwp_ee_read()/fwp_ee_write() so tools/hosttest can compile this file.
+ *
+ * Defaults: everything that existed in 20003 keeps its 20003 value
+ * (watchdog 333 ms, tach stale 250 ms, battery trip 512 counts, no flipper
+ * minimum, no slew, no current limit).  The 20003 closed-loop gains in these
+ * units would be Kp 400 (0.04 duty/ERPM) and Ki 240 (0.24 duty/(ERPM*s)):
+ * 1 old "au" = 12.5 ERPM, effort 1.0 = 1000 duty, PID at 100 Hz.  With the
+ * measured plant gain (54 ERPM/duty) that is a loop gain of ~2.2 and the
+ * host-test model overshoots 65 % at 0.06 m/s, so the defaults are
+ * Kp 150 (0.015) and Ki 60 (0.06, Ti = 0.25 s), tuned on the model
+ * (tools/hosttest/test_ctrl.c, tau 120 ms assumed, not yet measured).
+ * Feedforward and setpoint scale come from the B8
+ * bench run on 20003 (jack, no load, regs 2/4 = ERPM/2):
+ *   left  reg ~ 217*(byte offset - 7.2), right ~ 216*(offset - 8.0)
+ *   -> kV = 8 duty / 434 ERPM = 0.0184 duty/ERPM both sides.
+ * kS per side and direction from the 1-byte break-away sweep (jack test
+ * batch, each track alone): L fwd 8, L rev 9, R fwd 9, R rev 9 bytes
+ * -> 64 / 72 / 72 / 72 duty (1 byte = 8 duty).
+ * The 20003 feedforward (6.7 duty + 0.056 duty/ERPM) was ~9x too low in kS.
+ * SP_SCALE 2817 = the driver's open-loop scale (50 byte steps per m/s,
+ * 14085 ERPM per m/s); 250 reproduces the 20003 creep mapping.
+ */
+#include "fw_params.h"
+
+const fwp_meta_t fwp_meta[FWP_COUNT] = {
+  /*  def    min    max */
+  {   150,     0, 10000 },  /* KP            */
+  {    60,     0, 10000 },  /* KI            */
+  {   640,     0,  3000 },  /* KS_L (forward) */
+  {   720,     0,  3000 },  /* KS_R (forward) */
+  {  1843,     0, 20000 },  /* KV_L          */
+  {  1843,     0, 20000 },  /* KV_R          */
+  {  1000,     0,  1000 },  /* I_MAX         */
+  {  1000,     0,  1000 },  /* U_MAX         */
+  {     0,     0,   950 },  /* MEAS_ALPHA    */
+  {     0,     0, 32000 },  /* SP_ACCEL      */
+  {     0,     0, 32000 },  /* SP_DECEL      */
+  {  2817,   100,  3000 },  /* SP_SCALE      */
+  {   333,   100,  1000 },  /* WATCHDOG_MS   */
+  {   250,    50,  1000 },  /* TACH_STALE_MS */
+  {   500,   100,  5000 },  /* TACH_FAULT_MS */
+  {   150,    20,  1000 },  /* TACH_FAULT_U  */
+  {     0,     0,  1023 },  /* ILIM_L        */
+  {     0,     0,  1023 },  /* ILIM_R        */
+  {   512,   200,   512 },  /* BAT_OC_TRIP   */
+  {     0,     0,   500 },  /* FLIPPER_MIN   */
+  {     0,     0,  1023 },  /* LOWV_WARN     */
+  {   720,     0,  3000 },  /* KS_L_REV      */
+  {   720,     0,  3000 },  /* KS_R_REV      */
+};
+
+uint16_t fwp_val[FWP_COUNT];
+uint16_t fwp_status = 0;
+
+static uint16_t fwp_saved_crc = 0;
+static uint8_t  fwp_saved_valid = 0;
+static uint8_t  fwp_last_id = 0xFF;
+static uint8_t  fwp_last_result = FWP_W_NONE;
+static uint16_t fwp_write_count = 0;
+static uint8_t  fwp_save_result = FWP_SAVE_NONE;
+static uint8_t  fwp_save_count = 0;
+
+/* RX ISR -> main loop.  The ISR fills id/value/code, then sets pend. */
+static volatile uint8_t  fwp_seq = 0;        /* 0 idle, 1 id selected, 2 hi received */
+static volatile uint8_t  fwp_sel = 0xFF;     /* selected id (also for regs 140..146) */
+static volatile uint8_t  fwp_hi = 0;
+static volatile uint8_t  fwp_pend = 0;
+static volatile uint8_t  fwp_pend_id = 0;
+static volatile uint16_t fwp_pend_val = 0;
+static volatile uint8_t  fwp_pend_code = 0;  /* 0 = apply, else a result to record */
+static volatile uint8_t  fwp_busy = 0;
+static volatile uint8_t  fwp_req_save = 0;
+static volatile uint8_t  fwp_req_defaults = 0;
+
+uint16_t fwp_crc16(uint16_t crc, uint16_t word)
+{
+  uint8_t i, k;
+  uint8_t b;
+  for (k = 0; k < 2; k++) {
+    b = k == 0 ? (uint8_t)(word >> 8) : (uint8_t)word;
+    crc ^= (uint16_t)b << 8;
+    for (i = 0; i < 8; i++)
+      crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+  }
+  return crc;
+}
+
+static uint16_t fwp_table_crc(const uint16_t *v)
+{
+  uint8_t i;
+  uint16_t crc = fwp_crc16(0xFFFFu, FWP_LAYOUT_WORD);
+  for (i = 0; i < FWP_COUNT; i++) crc = fwp_crc16(crc, v[i]);
+  return crc;
+}
+
+static void fwp_update_dirty(void)
+{
+  if (fwp_saved_valid && fwp_table_crc(fwp_val) == fwp_saved_crc) fwp_status &= ~FWP_S_DIRTY;
+  else fwp_status |= FWP_S_DIRTY;
+}
+
+void fwp_defaults(void)
+{
+  uint8_t i;
+  for (i = 0; i < FWP_COUNT; i++) fwp_val[i] = fwp_meta[i].def;
+  fwp_update_dirty();
+}
+
+uint8_t fwp_set(uint8_t id, uint16_t v)
+{
+  if (id >= FWP_COUNT) return FWP_W_BAD_ID;
+  if (v < fwp_meta[id].min || v > fwp_meta[id].max) return FWP_W_RANGE;
+  fwp_val[id] = v;
+  fwp_update_dirty();
+  return FWP_W_OK;
+}
+
+/* Boot: use the stored table only if layout, CRC and every bound check
+ * pass; otherwise defaults, with the reason in fwp_status. */
+void fwp_load(void)
+{
+  uint16_t tmp[FWP_COUNT];
+  uint16_t layout, crc;
+  uint8_t i;
+
+  fwp_status = 0;
+  fwp_saved_valid = 0;
+  for (i = 0; i < FWP_COUNT; i++) fwp_val[i] = fwp_meta[i].def;
+
+  layout = fwp_ee_read(FWP_EE_BASE);
+  if (layout == 0xFFFFu) {                /* never saved (or erased) */
+    fwp_status |= FWP_S_NO_TABLE;
+    fwp_update_dirty();
+    return;
+  }
+  if (layout != FWP_LAYOUT_WORD) {
+    fwp_status |= FWP_S_LAYOUT_FAIL;
+    fwp_update_dirty();
+    return;
+  }
+  for (i = 0; i < FWP_COUNT; i++) tmp[i] = fwp_ee_read(FWP_EE_BASE + 1u + i);
+  crc = fwp_ee_read(FWP_EE_BASE + 1u + FWP_COUNT);
+  if (crc != fwp_table_crc(tmp)) {
+    fwp_status |= FWP_S_CRC_FAIL;
+    fwp_update_dirty();
+    return;
+  }
+  for (i = 0; i < FWP_COUNT; i++) {
+    if (tmp[i] < fwp_meta[i].min || tmp[i] > fwp_meta[i].max) {
+      fwp_status |= FWP_S_RANGE_FAIL;
+      fwp_update_dirty();
+      return;
+    }
+  }
+  for (i = 0; i < FWP_COUNT; i++) fwp_val[i] = tmp[i];
+  fwp_saved_crc = crc;
+  fwp_saved_valid = 1;
+  fwp_status |= FWP_S_LOADED;
+  fwp_update_dirty();
+}
+
+/* Values first, then layout, CRC last: an interrupted save fails the CRC at
+ * the next boot and falls back to defaults instead of a mixed table.
+ * DataEEWrite skips words that did not change. */
+uint8_t fwp_save(void)
+{
+  uint8_t i, err = 0;
+  uint16_t crc = fwp_table_crc(fwp_val);
+
+  for (i = 0; i < FWP_COUNT; i++) err |= fwp_ee_write(fwp_val[i], FWP_EE_BASE + 1u + i);
+  err |= fwp_ee_write(FWP_LAYOUT_WORD, FWP_EE_BASE);
+  err |= fwp_ee_write(crc, FWP_EE_BASE + 1u + FWP_COUNT);
+
+  if (fwp_save_count < 0x7F) fwp_save_count++;   /* reg 138 stays < 0x8000 */
+  if (err) {
+    fwp_save_result = FWP_SAVE_WRITE_ERR;
+  } else {
+    fwp_save_result = FWP_SAVE_OK;
+    if (fwp_ee_read(FWP_EE_BASE) != FWP_LAYOUT_WORD ||
+        fwp_ee_read(FWP_EE_BASE + 1u + FWP_COUNT) != crc) fwp_save_result = FWP_SAVE_VERIFY_ERR;
+    for (i = 0; i < FWP_COUNT; i++)
+      if (fwp_ee_read(FWP_EE_BASE + 1u + i) != fwp_val[i]) fwp_save_result = FWP_SAVE_VERIFY_ERR;
+  }
+  if (fwp_save_result == FWP_SAVE_OK) {
+    fwp_saved_crc = crc;
+    fwp_saved_valid = 1;
+    fwp_status &= ~FWP_S_SAVE_FAIL;
+  } else {
+    fwp_status |= FWP_S_SAVE_FAIL;
+  }
+  fwp_update_dirty();
+  return fwp_save_result;
+}
+
+uint8_t fwp_service(void)
+{
+  uint8_t changed = 0;
+  uint8_t id, code;
+  uint16_t v;
+
+  if (fwp_pend) {
+    id = fwp_pend_id;
+    v = fwp_pend_val;
+    code = fwp_pend_code;
+    fwp_pend = 0;
+    if (code == 0) {
+      code = fwp_set(id, v);
+      if (code == FWP_W_OK) changed = 1;
+    }
+    fwp_last_id = id;
+    fwp_last_result = code;
+    fwp_write_count++;
+  }
+  if (fwp_busy) {
+    fwp_busy = 0;
+    fwp_last_result = FWP_W_BUSY;
+    fwp_write_count++;
+  }
+  if (fwp_req_defaults) {
+    fwp_req_defaults = 0;
+    fwp_defaults();
+    changed = 1;
+  }
+  if (fwp_req_save) {
+    fwp_req_save = 0;
+    fwp_save();
+  }
+  return changed;
+}
+
+static void fwp_post(uint8_t id, uint16_t v, uint8_t code)
+{
+  if (fwp_pend) { fwp_busy = 1; return; }
+  fwp_pend_id = id;
+  fwp_pend_val = v;
+  fwp_pend_code = code;
+  fwp_pend = 1;
+}
+
+void fwp_link_abort(void)
+{
+  if (fwp_seq == 2) fwp_post(fwp_sel, 0, FWP_W_ABORTED);
+  fwp_seq = 0;
+}
+
+/* Called for every valid frame.  241/242/243 must be consecutive frames with
+ * all motor bytes at 125; anything else in between cancels the sequence. */
+void fwp_link_frame(uint8_t cmd, uint8_t val, int motors_neutral)
+{
+  if (cmd == FWP_CMD_SELECT || cmd == FWP_CMD_HI || cmd == FWP_CMD_LO) {
+    if (!motors_neutral) {
+      if (fwp_seq != 0 || cmd != FWP_CMD_SELECT) fwp_post(fwp_sel, 0, FWP_W_NOT_NEUTRAL);
+      else fwp_post(val, 0, FWP_W_NOT_NEUTRAL);
+      fwp_seq = 0;
+      return;
+    }
+    if (cmd == FWP_CMD_SELECT) {
+      fwp_sel = val;
+      fwp_seq = 1;
+    } else if (cmd == FWP_CMD_HI && fwp_seq == 1) {
+      fwp_hi = val;
+      fwp_seq = 2;
+    } else if (cmd == FWP_CMD_LO && fwp_seq == 2) {
+      fwp_post(fwp_sel, ((uint16_t)fwp_hi << 8) | val, 0);
+      fwp_seq = 0;
+    } else {
+      fwp_link_abort();            /* hi without select, lo without hi */
+    }
+    return;
+  }
+  fwp_link_abort();
+}
+
+void fwp_request_save(void) { fwp_req_save = 1; }
+void fwp_request_defaults(void) { fwp_req_defaults = 1; }
+
+uint16_t fwp_register(uint8_t reg, uint8_t *handled)
+{
+  uint8_t sel = fwp_sel;
+  *handled = 1;
+  if (reg >= 160u && !(reg & 1u) && (uint8_t)((reg - 160u) >> 1) < FWP_COUNT)
+    return fwp_val[(reg - 160u) >> 1];
+  switch (reg) {
+    case 102: return FWP_LAYOUT_WORD;
+    case 104: return fwp_status;
+    case 106: return ((uint16_t)fwp_last_id << 8) | fwp_last_result;
+    case 108: return fwp_write_count & 0x7FFFu;
+    case 138: return ((uint16_t)fwp_save_count << 8) | fwp_save_result;
+    case 140: return sel;
+    case 142: return sel < FWP_COUNT ? fwp_meta[sel].min : 0x8000u;
+    case 144: return sel < FWP_COUNT ? fwp_meta[sel].max : 0x8000u;
+    case 146: return sel < FWP_COUNT ? fwp_meta[sel].def : 0x8000u;
+  }
+  *handled = 0;
+  return 0x8000u;
+}
