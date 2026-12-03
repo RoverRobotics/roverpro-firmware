@@ -290,7 +290,7 @@ crapout5:
      		M2_BRAKE=Clear_ActiveLO;
      		//coast flipper
      		M3_COAST=Set_ActiveLO;
-     		PWM1Duty(0);
+     		PWM3Duty(0); // F5: was PWM1Duty(0), left the flipper PWM running
      		M3_BRAKE=Clear_ActiveLO;
 
         send_debug_uart_string("Initial motor velocities out of bounds!\r\n",41);

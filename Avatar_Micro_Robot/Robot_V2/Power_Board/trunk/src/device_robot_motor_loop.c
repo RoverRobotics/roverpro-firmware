@@ -73,9 +73,15 @@ void closed_loop_control_init(void)
 {
   Nop();
   Nop();
-IC_Init(kIC01, M1_TACHO_RPN, 5000); //1000 was TOO aggressive. If robot was moving slowly, the IC_Updateperiods()
-                                    // function was actually zeroing out speeds while the robot was moving!!!!!
-IC_Init(kIC02, M2_TACHO_RPN, 5000); // same notes....
+// F4: stale-tach timeout. 1.0.9 passed 5000 through a uint8_t parameter, i.e.
+// 136 ms; 20002 widened the parameter and so stretched it to ~5.06 s, which
+// held the last non-zero RPM for seconds after a stop (phantom odometry).
+// 250 -> 1000 Timer4 ticks @3.95 kHz = ~253 ms: still ~1.8x the 1.0.9 value
+// (so slow driving is not zeroed as in the "1000 was too aggressive" note,
+// which really meant 1000 mod 256 = 232 ms), but bounded.
+#define TACH_STALE_TIMEOUT_MS 250
+IC_Init(kIC01, M1_TACHO_RPN, TACH_STALE_TIMEOUT_MS);
+IC_Init(kIC02, M2_TACHO_RPN, TACH_STALE_TIMEOUT_MS);
  	PID_Init(LEFT_CONTROLLER, MAX_EFFORT, MIN_EFFORT, K_P, K_I, K_D);
  	PID_Init(RIGHT_CONTROLLER, MAX_EFFORT, MIN_EFFORT, K_P, K_I, K_D);
 

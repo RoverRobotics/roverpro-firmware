@@ -69,6 +69,7 @@ Description: Returns the last-computed period in units of 16-microseconds.
   chosen timeout time.
 *******************************************************************************/
 unsigned int IC_period(const kICModule module);
+uint16_t IC_ticks16(void);  // F1: Timer4 tick counter, low 16 bits (~3.95 kHz)
 int MotorDirection(int Channel);
 
 
