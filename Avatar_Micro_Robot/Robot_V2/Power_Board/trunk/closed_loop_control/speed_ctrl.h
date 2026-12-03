@@ -37,6 +37,38 @@
 #define SC_F_SAT      0x04  /* effort at its cap */
 #define SC_F_MEAS_BAD 0x08  /* implausible tach period this sample */
 
+/* 20007: battery-overcurrent back-off (closed loop).  After the board's
+ * battery trip (OverCurrent, ~100 ms) the controllers stay reset for the
+ * hold-off, then ramp back: the setpoint at SP_ACCEL and the effort at most
+ * at the ramp-back rate (instead of U_SLEW) for as long as a full-scale ramp
+ * at that rate takes.  latch_n trips within the window latch effort 0 until
+ * both drive commands return to 0.  All four are parameters (ids 25..28);
+ * the SC_OC_* values are the defaults, used until sc_oc_config(). */
+#define SC_OC_HOLDOFF   50u     /* samples: 0.5 s */
+#define SC_OC_WINDOW    1000u   /* samples: 10 s */
+#define SC_OC_LATCH_N   3u
+#define SC_OC_RAMP      330.0f  /* duty/s */
+
+#define SC_OC_NORMAL    0u
+#define SC_OC_TRIPPED   1u      /* board trip active */
+#define SC_OC_HOLD      2u      /* hold-off after the trip */
+#define SC_OC_LATCHED   3u      /* repeated trips: effort 0 until the command is 0 */
+#define SC_OC_RAMPBACK  4u      /* driving again, effort rise limited to the ramp-back rate */
+
+typedef struct {
+  uint8_t  state;
+  uint8_t  in_window;          /* trips counted in the current window */
+  uint16_t hold;               /* samples left in SC_OC_HOLD / SC_OC_RAMPBACK */
+  uint16_t window_age;         /* samples since the first trip of the window */
+  uint16_t trips_seen;         /* last trip count seen (counted by the 1 kHz check) */
+  /* configuration */
+  uint16_t holdoff_n;          /* samples */
+  uint16_t window_n;           /* samples */
+  uint8_t  latch_n;
+  float    ramp;               /* duty/s */
+  uint16_t rampback_n;         /* samples: 1000 duty at "ramp" */
+} sc_oc_t;
+
 typedef struct {
   float kp;            /* duty per ERPM */
   float ki;            /* duty per ERPM*s */
@@ -51,6 +83,7 @@ typedef struct {
   float tach_fault_u;  /* |u| at or above which missing edges count as a fault */
   uint16_t tach_fault_n;  /* samples */
   uint16_t ilim;       /* motor current limit, ADC counts, 0 = off */
+  float u_slew;        /* 20007: |effort| rise limit, duty/s above kS, 0 = off */
 } sc_gains_t;
 
 typedef struct {
@@ -71,5 +104,30 @@ float sc_slew(float cur, float tgt, float accel, float decel, float dt);
 float sc_step(sc_side_t *s, const sc_gains_t *g, float sp_cmd,
               float meas_raw, uint8_t tach_state, uint16_t current,
               uint8_t stop_now);
+/* 20007: battery-overcurrent log (regs 223..241).  Written by the main
+ * loop, read by the reply ISR (16-bit fields, atomic on the PIC24). */
+typedef struct {
+  uint16_t trips;        /* since boot, 15 bit */
+  uint16_t loop_at;      /* reg 132 value at the last trip */
+  uint32_t sample_at;    /* controller sample count at the last trip */
+  uint16_t bat[2];       /* battery-side A/B counts at the trip */
+  int16_t  u[2];         /* drive efforts (duty) at the trip */
+  uint16_t info;         /* lo: drive mode, bit 8/9: side A/B at or over the trip level */
+  uint16_t peak[2];      /* peak A/B counts since the last read */
+  uint8_t  peak_clear[2];
+} sc_oclog_t;
+
+void     sc_oclog_current(volatile sc_oclog_t *l, uint16_t a, uint16_t b);
+void     sc_oclog_trip(volatile sc_oclog_t *l, uint16_t a, uint16_t b, uint16_t level,
+                       uint16_t loop_count, uint32_t sample, int16_t u_l, int16_t u_r, uint8_t mode);
+uint16_t sc_oclog_age(volatile sc_oclog_t *l, uint32_t sample_now);   /* 0.1 s units, 0x7FFF = none / saturated */
+uint16_t sc_oclog_peak_read(volatile sc_oclog_t *l, uint8_t side);   /* read clears */
+
+/* 20007: once per controller sample; returns 1 while both sides must stop */
+void    sc_oc_init(sc_oc_t *o, uint16_t trips_now);   /* defaults + reset */
+void    sc_oc_config(sc_oc_t *o, uint16_t holdoff_ms, float ramp, uint8_t latch_n, uint16_t window_ms);
+void    sc_oc_reset(sc_oc_t *o, uint16_t trips_now);   /* state only, keeps the configuration */
+float   sc_oc_u_slew(const sc_oc_t *o, float u_slew);  /* effort rise limit to use this sample */
+uint8_t sc_oc_step(sc_oc_t *o, uint8_t oc_active, uint16_t trips_now, uint8_t cmd_zero);
 
 #endif

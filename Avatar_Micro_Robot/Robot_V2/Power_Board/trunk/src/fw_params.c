@@ -22,6 +22,33 @@
  * The 20003 feedforward (6.7 duty + 0.056 duty/ERPM) was ~9x too low in kS.
  * SP_SCALE 2817 = the driver's open-loop scale (50 byte steps per m/s,
  * 14085 ERPM per m/s); 250 reproduces the 20003 creep mapping.
+ *
+ * 20007:
+ *  - SP_ACCEL default 20000 ERPM/s (1.42 m/s^2), minimum 2000: a full-scale
+ *    setpoint step from rest no longer reaches the bridge as one jump.  The
+ *    open-loop ramp (660 duty/s, measured) leaves an effort excess over the
+ *    back-EMF of about 660 duty/s * tau (0.13 s) = 86 duty; the closed loop
+ *    following a setpoint ramp a leaves (kV + Kp) * a * tau = 0.0334 * a * 0.13,
+ *    which is the same 86 duty at a = 19 800 ERPM/s.  Bench (jack, fresh
+ *    pack): +100 from rest at 16 000 / 24 000 ERPM/s, peaks 180 / 211 raw
+ *    total, no trip.  0 ("off") is no longer accepted.
+ *  - SP_DECEL default 28000 ERPM/s (1.99 m/s^2, the driver's decel); it
+ *    limits reductions to a non-zero setpoint and reversals.  A zero
+ *    command still stops at once (as open loop and 20004..20006).
+ *  - SP_SCALE maximum 5000 (byte 250 = 62 500 ERPM = 4.4 m/s; the tach
+ *    plausibility limit SC_PERIOD_MIN is 62 500 ERPM): 40 byte steps per m/s
+ *    is SP_SCALE 3521 (byte 250 = 44 016 ERPM = 3.1 m/s).
+ *  - OL_RAMP (id 23) 660 duty/s: the open-loop ramp measured on a test robot
+ *    with 20006 (0 -> 981 duty in 1.49 s, 2026-11-23), now time based.
+ *  - U_SLEW (id 24) 660 duty/s: closed-loop effort may rise no faster than
+ *    the open-loop ramp (above the break-away kS, which is applied at once).
+ *  - ids 25..31 are protection settings (the driver writes them only with an
+ *    explicit unlock): battery-trip hold-off 500 ms, ramp-back 330 duty/s
+ *    (half the normal rise limit: the pack has just been at its limit),
+ *    3 trips in 10 s latch; fan profile 40 -> 50 degC as FANCtrlIni
+ *    programs it, 50 % while the tracks move.  Minimums keep each of them
+ *    from being switched off except FAN_MOTION_MIN (0 = no motion floor;
+ *    the chip's own profile still runs).
  */
 #include "fw_params.h"
 
@@ -36,9 +63,9 @@ const fwp_meta_t fwp_meta[FWP_COUNT] = {
   {  1000,     0,  1000 },  /* I_MAX         */
   {  1000,     0,  1000 },  /* U_MAX         */
   {     0,     0,   950 },  /* MEAS_ALPHA    */
-  {     0,     0, 32000 },  /* SP_ACCEL      */
-  {     0,     0, 32000 },  /* SP_DECEL      */
-  {  2817,   100,  3000 },  /* SP_SCALE      */
+  { 20000,  2000, 32000 },  /* SP_ACCEL      20007: was 0 (off), 0..32000 */
+  { 28000,     0, 32000 },  /* SP_DECEL      20007: was 0 */
+  {  2817,   100,  5000 },  /* SP_SCALE      20007: max was 3000 */
   {   333,   100,  1000 },  /* WATCHDOG_MS   */
   {   250,    50,  1000 },  /* TACH_STALE_MS */
   {   500,   100,  5000 },  /* TACH_FAULT_MS */
@@ -50,6 +77,15 @@ const fwp_meta_t fwp_meta[FWP_COUNT] = {
   {     0,     0,  1023 },  /* LOWV_WARN     */
   {   720,     0,  3000 },  /* KS_L_REV      */
   {   720,     0,  3000 },  /* KS_R_REV      */
+  {   660,   100,  2000 },  /* OL_RAMP       20007 */
+  {   660,   100, 10000 },  /* U_SLEW        20007 */
+  {   500,   100,  5000 },  /* OC_HOLDOFF_MS 20007 protection */
+  {   330,    50,  2000 },  /* OC_RAMP       20007 protection */
+  {     3,     1,    10 },  /* OC_LATCH_N    20007 protection */
+  { 10000,  1000, 30000 },  /* OC_WINDOW_MS  20007 protection */
+  {    40,    25,    50 },  /* FAN_T_START   20007 protection (FANCtrlIni value) */
+  {    50,    30,    70 },  /* FAN_T_FULL    20007 protection (FANCtrlIni value); used as >= start + 4 */
+  {   120,     0,   240 },  /* FAN_MOTION_MIN 20007 protection (50 %) */
 };
 
 uint16_t fwp_val[FWP_COUNT];
@@ -88,12 +124,18 @@ uint16_t fwp_crc16(uint16_t crc, uint16_t word)
   return crc;
 }
 
-static uint16_t fwp_table_crc(const uint16_t *v)
+/* 20007: layout word and count as parameters (the 20004 table has 23) */
+static uint16_t fwp_table_crc_n(uint16_t layout, const uint16_t *v, uint8_t n)
 {
   uint8_t i;
-  uint16_t crc = fwp_crc16(0xFFFFu, FWP_LAYOUT_WORD);
-  for (i = 0; i < FWP_COUNT; i++) crc = fwp_crc16(crc, v[i]);
+  uint16_t crc = fwp_crc16(0xFFFFu, layout);
+  for (i = 0; i < n; i++) crc = fwp_crc16(crc, v[i]);
   return crc;
+}
+
+static uint16_t fwp_table_crc(const uint16_t *v)
+{
+  return fwp_table_crc_n(FWP_LAYOUT_WORD, v, FWP_COUNT);
 }
 
 static void fwp_update_dirty(void)
@@ -148,8 +190,8 @@ static uint8_t fwp_read_retry(uint16_t first, uint8_t n, uint16_t *out)
  * before the first DEE access, so no path leaves zeros or a partial table. */
 void fwp_load(void)
 {
-  uint16_t tmp[FWP_COUNT + 2];       /* [0] layout, [1..COUNT] values, [COUNT+1] CRC */
-  uint8_t i;
+  uint16_t tmp[FWP_COUNT + 2];       /* [0] layout, [1..n] values, [n+1] CRC */
+  uint8_t i, n;
 
   fwp_status = 0;
   fwp_saved_valid = 0;
@@ -168,31 +210,44 @@ void fwp_load(void)
     fwp_status |= FWP_S_NO_TABLE;
     goto out;
   }
-  if (tmp[0] != FWP_LAYOUT_WORD) {
+  /* 20007: the current layout, or the 20004..20006 one (same ids, fewer) */
+  if (tmp[0] == FWP_LAYOUT_WORD) n = FWP_COUNT;
+  else if (tmp[0] == FWP_LAYOUT_WORD_20004) n = FWP_COUNT_V1_20004;
+  else {
     fwp_status |= FWP_S_LAYOUT_FAIL;
     goto out;
   }
-  if (fwp_read_retry(FWP_EE_BASE, FWP_COUNT + 2, tmp)) {
+  if (fwp_read_retry(FWP_EE_BASE, (uint8_t)(n + 2u), tmp)) {
     fwp_status |= FWP_S_EE_FAIL;
     goto out;
   }
-  if (tmp[0] != FWP_LAYOUT_WORD) {   /* changed between the two reads */
+  if (tmp[0] != (n == FWP_COUNT ? FWP_LAYOUT_WORD : FWP_LAYOUT_WORD_20004)) {   /* changed between the two reads */
     fwp_status |= FWP_S_EE_FAIL;
     goto out;
   }
-  if (tmp[FWP_COUNT + 1] != fwp_table_crc(tmp + 1)) {
+  if (tmp[n + 1] != fwp_table_crc_n(tmp[0], tmp + 1, n)) {
     fwp_status |= FWP_S_CRC_FAIL;
     goto out;
   }
-  for (i = 0; i < FWP_COUNT; i++) {
+  if (n != FWP_COUNT) {
+    /* 20007: "0 = off" in an old table was the old default; the slews now
+     * have non-zero defaults (and SP_ACCEL no longer accepts 0) */
+    if (tmp[1 + FWP_SP_ACCEL] == 0u) tmp[1 + FWP_SP_ACCEL] = fwp_meta[FWP_SP_ACCEL].def;
+    if (tmp[1 + FWP_SP_DECEL] == 0u) tmp[1 + FWP_SP_DECEL] = fwp_meta[FWP_SP_DECEL].def;
+  }
+  for (i = 0; i < n; i++) {
     if (tmp[1 + i] < fwp_meta[i].min || tmp[1 + i] > fwp_meta[i].max) {
       fwp_status |= FWP_S_RANGE_FAIL;
       goto out;
     }
   }
-  for (i = 0; i < FWP_COUNT; i++) fwp_val[i] = tmp[1 + i];
-  fwp_saved_crc = tmp[FWP_COUNT + 1];
-  fwp_saved_valid = 1;
+  for (i = 0; i < n; i++) fwp_val[i] = tmp[1 + i];
+  if (n == FWP_COUNT) {
+    fwp_saved_crc = tmp[FWP_COUNT + 1];
+    fwp_saved_valid = 1;
+  } else {
+    fwp_status |= FWP_S_MIGRATED;    /* not saved in this layout yet: DIRTY */
+  }
   fwp_status |= FWP_S_LOADED;
 out:
   (void)fwp_guard();                 /* last word on what goes live */

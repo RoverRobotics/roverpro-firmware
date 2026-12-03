@@ -12,6 +12,7 @@
 #include "fw_version.h"
 #include "fw_params.h"
 #include "boot_diag.h"   // 20005
+#include "i2c2_jobs.h"   // 20007
 #include <math.h>
 
 #define XbeeTest
@@ -89,6 +90,8 @@ int BATRecoveryTimerExpired=True;	//for initial powering of the power bus
 int BATRecoveryTimerCount=0;
 int closed_loop_control_timer_count = 0;
 int closed_loop_control_timer = 10;
+volatile uint16_t ol_ramp_ms = 0;	// 20007: 1 kHz time base of the open-loop ramp
+static uint8_t control_current_div = 0;	// 20007: ControlCurrent refresh every 4 ms
 int Xbee_FanSpeedTimerEnabled=False;
 int Xbee_FanSpeedTimerExipred=False;
 int Xbee_FanSpeedTimerCount=0;
@@ -570,7 +573,10 @@ void Device_MotorController_Process()
  	//Run control loop
 	if(IFS0bits.T1IF==SET)
 	{
- 		PORTFbits.RF5=!PORTFbits.RF5;
+ 		// 20007: no more "PORTFbits.RF5=!PORTFbits.RF5" here: RF5 is SCL2, and the
+ 		// read-modify-write of PORTF also rewrote the flipper brake/coast latches
+ 		i2c2j_tick_ms();	// 20007: I2C2 job time base
+ 		ol_ramp_ms++;		// 20007: open-loop ramp time base
  		//clear the flag
  		IFS0bits.T1IF=CLEAR;
  	 	//check LMotor,RMotor and Flipper
@@ -706,19 +712,9 @@ void Device_MotorController_Process()
  	{
  		CurrentSurgeRecoverTimerExpired=True;
  	}
- 	if(I2C2TimerCount>=I2C2Timer)
- 	{
-
-		//i2c2 didn't finish last time -- init variables so that
-		//the value doesn't just stay the same
-		if(I2C2TimerExpired==True)
-		{
-      re_init_i2c2();
-		}
-  	I2C2TimerExpired=True;
- 		I2C2TimerCount=0;
- 		I2C2XmitReset=True;
- 	}
+ 	// 20007: I2C2 is scheduled by i2c2_jobs.c (a job every 25 ms, each wait
+ 	// bounded); the forced re-init of the module every 25 ms is gone
+ 	I2C2TimerCount=0;
  	if(I2C3TimerCount>=I2C3Timer)
  	{
 		if(I2C3TimerExpired==True)
@@ -789,6 +785,18 @@ void Device_MotorController_Process()
  		{
  			GetCurrent(i);
  		}
+ 		// 20007: the 8 ms mean behind regs 10/12 (and ILIM) is refreshed every
+ 		// 4 ms in every state (regs 10/12 are copied every 4 ms); it used to be
+ 		// refreshed only from UpdateSpeed(), which stops running when a motor
+ 		// stops, so the regs froze at the last driving value
+ 		if(++control_current_div >= 4)
+ 		{
+ 			control_current_div = 0;
+ 			for(i=0;i<3;i++)
+ 			{
+ 				GetControlCurrent(i);
+ 			}
+ 		}
  		TotalCurrent=RealTimeCurrent[LMotor]+RealTimeCurrent[RMotor]+RealTimeCurrent[Flipper];
 		//printf("\nTotal Current%ld:\n",TotalCurrent);
  	} 
@@ -810,11 +818,7 @@ void Device_MotorController_Process()
  		CurrentSurgeRecoverTimerExpired=False;
  		MotorRecovering=False;
  	}
- 	if(I2C2TimerExpired==True)
- 	{
- 		//update data on I2C3, reset the I2C data accquiring sequence
- 		I2C2Update();
- 	}
+ 	I2C2Update();	// 20007: every pass; the job engine paces itself
  	if(I2C3TimerExpired==True)
  	{
  		//update data on I2C3, reset the I2C data accquiring sequence
@@ -892,6 +896,7 @@ void Device_MotorController_Process()
  		REG_PWR_BAT_VOLTAGE.b=temp2>>ShiftBits;*/
 		REG_PWR_A_CURRENT = temp1>>ShiftBits;
 		REG_PWR_B_CURRENT = temp2>>ShiftBits;
+		closed_loop_note_bat_current((unsigned int)(temp1>>ShiftBits),(unsigned int)(temp2>>ShiftBits));	// 20007: peaks
 
  		BATVolCheckingTimerExpired=False;
  		#ifdef BATProtectionON
@@ -906,6 +911,11 @@ void Device_MotorController_Process()
 			overcurrent_counter++;
 			if(overcurrent_counter > 10)
 			{
+				// 20007: count each trip and keep its context (regs 223..237)
+				if(OverCurrent==False)
+				{
+					closed_loop_note_bat_oc((unsigned int)(temp1>>ShiftBits),(unsigned int)(temp2>>ShiftBits),fwp_get(FWP_BAT_OC_TRIP));
+				}
 				PWM1Duty(0);
 				PWM2Duty(0);
 				PWM3Duty(0);
@@ -1522,7 +1532,9 @@ void ServoInput()
  	//printf("%u,%u,%u\n",Event[LMotor],Event[RMotor],Event[Flipper]);	
 }
 
-int speed_control_loop(unsigned char i, int desired_speed)
+// 20007: moves the ramp output by at most "step" duty toward the target
+// (was 1 per call, with calls every 6 / 16 main-loop passes)
+int speed_control_loop(unsigned char i, int desired_speed, int step)
 {
 	static int motor_speed[3] = {0,0,0};
 //	static int motor_rpm[3] = {0,0,0};
@@ -1584,13 +1596,13 @@ int speed_control_loop(unsigned char i, int desired_speed)
 	
 		if(motor_speed[i] < desired_speed)
 		{
-			motor_speed[i]++;
+			motor_speed[i]+=step;
 			if(motor_speed[i] >= desired_speed)
 				motor_speed[i] = desired_speed;
 		}
 		else if (motor_speed[i] > desired_speed)
 		{
-			motor_speed[i]--;
+			motor_speed[i]-=step;
 			if(motor_speed[i] <= desired_speed)
 				motor_speed[i] = desired_speed;
 		}
@@ -1610,12 +1622,44 @@ int speed_control_loop(unsigned char i, int desired_speed)
 
 }
 
+// 20007: open-loop ramp rates.  Drive: parameter OL_RAMP (duty/s, default
+// 660 = the measured rate of the old 1-duty-per-6-passes ramp).  Flipper:
+// the old ramp was 1 per 16 passes, i.e. 6/16 of the drive rate.
+#define OL_FLIPPER_RAMP_DUTY_PER_S 248u
+#define OL_RAMP_MAX_DT_MS 50u	// a stalled loop does not turn into one big step
+
+// duty steps due since the last call for a rate in duty/s; *acc keeps the
+// remainder in duty/1000 so the average rate is exact.  16-bit adds only
+// (acc < 1000 + rate <= 3000); dt_ms is at most OL_RAMP_MAX_DT_MS.
+static int ol_ramp_steps(uint16_t dt_ms, uint16_t rate, uint16_t *acc)
+{
+	int n = 0;
+	uint16_t a = *acc;
+	while(dt_ms--)
+	{
+		a += rate;
+		while(a >= 1000u)
+		{
+			a -= 1000u;
+			n++;
+		}
+	}
+	*acc = a;
+	return n;
+}
+
 void USBInput()
 {
   	int i;
 	static int USB_New_Data_Received;
 	static unsigned int control_loop_counter = 0;
 	static unsigned int flipper_control_loop_counter = 0;
+	static uint16_t ol_last_ms = 0;		// 20007
+	static uint16_t ol_acc_drive = 0;
+	static uint16_t ol_acc_flip = 0;
+	uint16_t ol_dt;
+	int ol_step_drive = 0;
+	int ol_step_flip = 0;
 
   typedef enum {
     HIGH_SPEED = 0,
@@ -1634,36 +1678,27 @@ void USBInput()
   {
     case HIGH_SPEED:
 
-    	control_loop_counter++;
-    	flipper_control_loop_counter++;
-
-    	if(control_loop_counter > 5)
+    	// 20007: time based (1 kHz tick) instead of every 6th / 16th main-loop
+    	// pass; called every pass so a zero command or OverCurrent still
+    	// clears the output at once
+    	ol_dt = (uint16_t)(ol_ramp_ms - ol_last_ms);
+    	ol_last_ms = ol_ramp_ms;
+    	if(ol_dt > OL_RAMP_MAX_DT_MS) ol_dt = OL_RAMP_MAX_DT_MS;
+    	if(ol_dt)
     	{
-    		control_loop_counter = 0;
+    		ol_step_drive = ol_ramp_steps(ol_dt, fwp_get(FWP_OL_RAMP), &ol_acc_drive);
+    		ol_step_flip = ol_ramp_steps(ol_dt, OL_FLIPPER_RAMP_DUTY_PER_S, &ol_acc_flip);
+    	}
 			#ifndef XbeeTest
-				//printf("wrong loop");
-    	 		Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,REG_MOTOR_VELOCITY.left);
-    	 		Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,REG_MOTOR_VELOCITY.right);
+    	 		Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,REG_MOTOR_VELOCITY.left,ol_step_drive);
+    	 		Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,REG_MOTOR_VELOCITY.right,ol_step_drive);
+    			Robot_Motor_TargetSpeedUSB[2]=speed_control_loop(2,REG_MOTOR_VELOCITY.flipper,ol_step_flip);
 			#endif
 			#ifdef XbeeTest
-				//printf("XL%d,XR,%d",Xbee_MOTOR_VELOCITY[0],Robot_Motor_TargetSpeedUSB[1]);
-				Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,Xbee_MOTOR_VELOCITY[0]);
-				Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,Xbee_MOTOR_VELOCITY[1]);
-				//printf("L%d,R%d\n",Robot_Motor_TargetSpeedUSB[0],Robot_Motor_TargetSpeedUSB[1]);
+				Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,Xbee_MOTOR_VELOCITY[0],ol_step_drive);
+				Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,Xbee_MOTOR_VELOCITY[1],ol_step_drive);
+				Robot_Motor_TargetSpeedUSB[2]=flipper_apply_min_effort(speed_control_loop(2,Xbee_MOTOR_VELOCITY[2],ol_step_flip));
 			#endif
-    	}
-    
-    	if(flipper_control_loop_counter > 15)
-    	{
-    		flipper_control_loop_counter  = 0;
-			#ifndef XbeeTest
-    			Robot_Motor_TargetSpeedUSB[2]=speed_control_loop(2,REG_MOTOR_VELOCITY.flipper);
-			#endif
-			#ifdef XbeeTest
-				Robot_Motor_TargetSpeedUSB[2]=flipper_apply_min_effort(speed_control_loop(2,Xbee_MOTOR_VELOCITY[2]));
-				//printf();
-			#endif
-    	}
 	#ifdef XbeeTest
       if(REG_MOTOR_SLOW_SPEED == 1 )
         state = DECEL_AFTER_HIGH_SPEED;
@@ -1684,9 +1719,9 @@ void USBInput()
     		control_loop_counter = 0;
 
         //set speed to 1 (speed of 0 immediately stops motors)
-    	 	Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,1);
-    	 	Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,1);
-    		Robot_Motor_TargetSpeedUSB[2]=speed_control_loop(2,1);
+    	 	Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,1,1);
+    	 	Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,1,1);
+    		Robot_Motor_TargetSpeedUSB[2]=speed_control_loop(2,1,1);
     	}
 
       //motors are stopped if speed falls below 1%
@@ -2202,7 +2237,8 @@ void I2C3ResigsterWrite(int8_t ICAddW, int8_t RegAdd, int8_t Data)
 }
 
 // 20006: boot fan burst, in 2 x block_ms(250) steps (was 10)
-#define FAN_BOOT_BURST_STEPS 2
+// 20007: 3 steps, ~2.4 s (each step is 2 x block_ms(250) = ~0.81 s real)
+#define FAN_BOOT_BURST_STEPS 3
 
 void FANCtrlIni()
 {
@@ -3488,6 +3524,7 @@ void Motor_U1RXInterrupt(void)
 
 void initialize_i2c2_registers(void)
 {
+	i2c2j_init();	// 20007
 	REG_MOTOR_TEMP.left = 255;
 	REG_MOTOR_TEMP.right = 255;
 	REG_MOTOR_TEMP.board = 255;

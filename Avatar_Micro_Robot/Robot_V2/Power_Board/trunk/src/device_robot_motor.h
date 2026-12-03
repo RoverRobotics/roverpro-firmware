@@ -109,7 +109,7 @@
 #define CurrentCtrlTimer 1 	//1K
 #define CurrentSurgeRecoverTimer 10 //10ms
 #define USBTimeOutTimer 333 	//3Hz--333ms
-#define Xbee_FanSpeedTimer 333	//3Hz--333ms
+#define Xbee_FanSpeedTimer 10000	// 20007: host fan override (cmd 20) held 10 s after the last frame (was 333 ms)
 //#define USBTimeOutTimer 3333 	//0.3Hz--3333ms
 #define SwitchDirectionTimer 10 	//10ms
 #define StateMachineTimer 1 	//1KHz

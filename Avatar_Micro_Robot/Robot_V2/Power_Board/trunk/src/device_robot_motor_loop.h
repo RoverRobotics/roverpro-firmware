@@ -18,6 +18,15 @@ int flipper_apply_min_effort(int effort);
 void closed_loop_note_voltage(unsigned int a, unsigned int b);
 uint16_t fw_capabilities(void);
 uint16_t closed_loop_register(uint8_t reg);
+/* 20007 */
+void closed_loop_note_bat_current(unsigned int a, unsigned int b);
+void closed_loop_note_bat_oc(unsigned int a, unsigned int b, uint16_t trip_level);
+
+/* 20007: regs 116..122 report ERPM >> CL_SPEED_TEL_SHIFT (reg 245), so the
+ * full speed range fits int16 (+-131 068 ERPM = 9.3 m/s; 1 count = 4 ERPM
+ * = 0.28 mm/s).  The controller itself works in float ERPM. */
+#define CL_SPEED_TEL_SHIFT  2u
+#define CL_SPEED_TEL_K      0.25f
 
 /* reg 110 DRIVE_MODE = USBInput() state */
 #define CL_MODE_OPEN_LOOP       0
@@ -40,6 +49,7 @@ uint16_t closed_loop_register(uint8_t reg);
 #define CL_FAULT_PARAM_FALLBACK  0x0800u
 #define CL_FAULT_COMMS           0x1000u
 #define CL_FAULT_CL_ACTIVE       0x2000u
+#define CL_FAULT_OC_LATCH        0x4000u  /* 20007: repeated battery trips, effort held 0 until the command is 0 */
 
 #define MAX_NUM_CONTROLLERS   8
 

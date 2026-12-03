@@ -43,11 +43,26 @@ enum {
   FWP_LOWV_WARN,     /* cell voltage ADC counts, 0 = off */
   FWP_KS_L_REV,      /* 0.1 duty, reverse              */
   FWP_KS_R_REV,      /* 0.1 duty, reverse              */
+  FWP_OL_RAMP,       /* 20007: open-loop drive ramp, duty/s (was 1 duty per 6 main-loop passes) */
+  FWP_U_SLEW,        /* 20007: closed-loop effort rise limit, duty/s */
+  /* 20007 protection (tier 2): battery-overcurrent back-off and fan */
+  FWP_OC_HOLDOFF_MS, /* ms of effort 0 after a battery trip clears (closed loop) */
+  FWP_OC_RAMP,       /* duty/s effort rise limit while ramping back after the hold-off */
+  FWP_OC_LATCH_N,    /* trips within OC_WINDOW_MS that latch effort 0 */
+  FWP_OC_WINDOW_MS,  /* ms */
+  FWP_FAN_T_START,   /* degC: fan chip profile start (50 % duty) */
+  FWP_FAN_T_FULL,    /* degC: fan chip profile 100 % duty */
+  FWP_FAN_MOTION_MIN,/* fan duty (0..240) at least while the tracks move, 0 = off */
   FWP_COUNT
 };
 
 #define FWP_LAYOUT_VERSION   1u
 #define FWP_LAYOUT_WORD      ((FWP_LAYOUT_VERSION << 8) | FWP_COUNT)
+/* 20007: ids are only ever appended within layout version 1, so a table
+ * stored by 20004..20006 (version 1, 23 values) is still read: its values
+ * keep their ids, ids 23.. get defaults (reg 104 MIGRATED + DIRTY) */
+#define FWP_COUNT_V1_20004   23u
+#define FWP_LAYOUT_WORD_20004 ((FWP_LAYOUT_VERSION << 8) | FWP_COUNT_V1_20004)
 #define FWP_EE_BASE          255u   /* DEE bank 1; bank 0 holds the flipper offset */
 
 #define FWP_CMD_SELECT       241u
@@ -81,6 +96,7 @@ enum {
 #define FWP_S_SAVE_FAIL      0x0040u  /* last save failed            */
 #define FWP_S_EE_FAIL        0x0080u  /* 20005: DEE init/read error or unstable read at boot: defaults */
 #define FWP_S_GUARD          0x0100u  /* 20005: a live value was out of bounds and was reset to its default */
+#define FWP_S_MIGRATED       0x0200u  /* 20007: loaded from an older layout-1 table (fewer ids); new ids at defaults */
 #define FWP_S_FALLBACK       (FWP_S_CRC_FAIL | FWP_S_LAYOUT_FAIL | FWP_S_RANGE_FAIL | FWP_S_EE_FAIL | FWP_S_GUARD)
 
 /* reg 138 low byte: last save result */
@@ -124,7 +140,8 @@ uint8_t  fwp_ee_write(uint16_t val, uint16_t addr);
 uint8_t  fwp_ee_init(void);          /* 20005: DataEEInit(), 0 = ok */
 uint8_t  fwp_ee_error(void);
 uint8_t  fwp_flipper_offset_write(uint16_t v);   /* 20006: FWP_W_OK / _RANGE / _STORE_ERR */
-uint16_t fwp_flipper_offset_read(void);          /* 20006: 0..359, 0x8000 = never calibrated */         /* 20005: != 0 if the DEE reported an error since the last call (clears it);
-                                        "address never written" is not an error */
+uint16_t fwp_flipper_offset_read(void);          /* 20006: 0..359, 0x8000 = never calibrated */
+/* fwp_ee_error() (20005): != 0 if the DEE reported an error since the last call (clears it);
+   "address never written" is not an error */
 
 #endif

@@ -9,6 +9,12 @@
  * The flipper stays open loop in every mode.
  * 20005: every parameter is read through fwp_get() (never out of bounds);
  * regs 148/150/152 boot diagnostics.
+ * 20007: battery-overcurrent back-off/latch (sc_oc_step), trip context and
+ * counter (regs 223..237), peak battery currents (239/241), back-off state
+ * (243), effort rise limit U_SLEW, speed telemetry 116..122 in ERPM >> 2
+ * (reg 245), I2C2/fan registers 201..221 (device_robot_motor_i2c.c).  The
+ * 20007 telemetry uses odd registers so it can never meet a parameter
+ * register (160 + 2 * id).
  *
  * Host byte -> setpoint (closed loop only):
  *   d = byte - 125 (-125..125),  v_sp [ERPM] = d * SP_SCALE / 10
@@ -56,6 +62,14 @@ static uint8_t cl_overrun = 0;
 static uint16_t cl_last_tick = 0;
 static uint8_t cl_have_tick = 0;
 
+/* 20007: battery overcurrent bookkeeping (trip edge recorded by the 1 kHz
+ * check in Device_MotorController_Process) */
+static sc_oc_t  cl_oc;
+static float    cl_u_slew = 0.0f;             /* U_SLEW (duty/s); the back-off may lower it */
+static volatile sc_oclog_t oc_log;            /* trip count, last-trip context, peaks */
+static uint32_t cl_samples = 0;               /* 10 ms samples since boot */
+static volatile uint16_t tel_oc_age = 0x7FFFu; /* reg 227, computed here: the ISR never reads a 32-bit count */
+
 /* telemetry, 16-bit so the reply ISR reads each value atomically */
 static volatile int16_t  tel_sp[2], tel_meas[2], tel_u[2], tel_i[2], tel_flip;
 static volatile uint16_t tel_faults, tel_sticky, tel_count, tel_dt_max;
@@ -85,13 +99,19 @@ void closed_loop_apply_params(void)
     g->tach_fault_u = (float)fwp_get(FWP_TACH_FAULT_U);
     g->tach_fault_n = fwp_get(FWP_TACH_FAULT_MS) / 10u;
     g->ilim = fwp_get(i == CL_LEFT ? FWP_ILIM_L : FWP_ILIM_R);
+    g->u_slew = (float)fwp_get(FWP_U_SLEW);   /* 20007 */
   }
+  /* 20007: U_SLEW and the battery-trip back-off (protection ids 25..28) */
+  cl_u_slew = (float)fwp_get(FWP_U_SLEW);
+  sc_oc_config(&cl_oc, fwp_get(FWP_OC_HOLDOFF_MS), (float)fwp_get(FWP_OC_RAMP),
+               (uint8_t)fwp_get(FWP_OC_LATCH_N), fwp_get(FWP_OC_WINDOW_MS));
   IC_SetTimeout(kIC01, fwp_get(FWP_TACH_STALE_MS));
   IC_SetTimeout(kIC02, fwp_get(FWP_TACH_STALE_MS));
 }
 
 void closed_loop_control_init(void)
 {
+  sc_oc_init(&cl_oc, 0);   /* 20007: before closed_loop_apply_params() configures it */
   // F4: stale-tach timeout, now FWP_TACH_STALE_MS (default 250 -> 1000
   // Timer4 ticks @3.95 kHz = ~253 ms, as 20003).
   IC_Init(kIC01, M1_TACHO_RPN, fwp_get(FWP_TACH_STALE_MS));
@@ -123,6 +143,7 @@ void handle_closed_loop_control(unsigned int OverCurrent)
   long cur;
   uint16_t now, dt, faults;
   uint8_t stop;
+  uint8_t oc_hold;
 
   now = IC_ticks16();
   if (cl_have_tick) {
@@ -133,7 +154,18 @@ void handle_closed_loop_control(unsigned int OverCurrent)
   cl_last_tick = now;
   cl_have_tick = 1;
 
-  stop = !cl_active || OverCurrent || cl_stop_now;
+  /* 20007: after a battery trip hold, then ramp in; repeated trips latch */
+  cl_samples++;
+  tel_oc_age = sc_oclog_age(&oc_log, cl_samples);
+  if (cl_active)
+    oc_hold = sc_oc_step(&cl_oc, OverCurrent != 0, oc_log.trips,
+                         desired_velocity_left / 8 == 0 && desired_velocity_right / 8 == 0);
+  else {
+    sc_oc_reset(&cl_oc, oc_log.trips);
+    oc_hold = 0;
+  }
+  stop = !cl_active || OverCurrent || cl_stop_now || oc_hold;
+  cl_gains[CL_LEFT].u_slew = cl_gains[CL_RIGHT].u_slew = sc_oc_u_slew(&cl_oc, cl_u_slew);
   cl_stop_now = 0;
   faults = 0;
 
@@ -154,9 +186,9 @@ void handle_closed_loop_control(unsigned int OverCurrent)
     u = sc_step(&cl_side[i], &cl_gains[i], sp_cmd, v, ts, (uint16_t)cur, stop);
     closed_loop_effort[i] = sat16(u);
 
-    tel_meas[i] = sat16(cl_side[i].meas);
+    tel_meas[i] = sat16(cl_side[i].meas * CL_SPEED_TEL_K);     /* 20007: ERPM >> 2 */
     if (cl_active) {
-      tel_sp[i] = sat16(cl_side[i].sp);
+      tel_sp[i] = sat16(cl_side[i].sp * CL_SPEED_TEL_K);
       tel_u[i]  = (int16_t)closed_loop_effort[i];
       tel_i[i]  = sat16(cl_side[i].sp < 0.0f ? -cl_side[i].integ : cl_side[i].integ);
     } else {
@@ -177,6 +209,7 @@ void handle_closed_loop_control(unsigned int OverCurrent)
   if (fwp_status & FWP_S_FALLBACK) faults |= CL_FAULT_PARAM_FALLBACK;   /* 20005: incl. EE_FAIL, GUARD */
   if (cl_comms_lost) faults |= CL_FAULT_COMMS;
   if (cl_active) faults |= CL_FAULT_CL_ACTIVE;
+  if (cl_oc.state == SC_OC_LATCHED) faults |= CL_FAULT_OC_LATCH;   /* 20007 */
   tel_faults = faults;
   tel_sticky |= faults;
   tel_count = (tel_count + 1u) & 0x7FFFu;
@@ -257,6 +290,22 @@ extern uint16_t boot_last_trap;
 extern volatile uint8_t boot_stage;                    /* 20006 */
 uint16_t boot_rcon_register(void);
 
+/* 20007: battery-side currents once per ms (same 4-sample means as the
+ * BAT_OC_TRIP check): peaks for regs 239/241 */
+void closed_loop_note_bat_current(unsigned int a, unsigned int b)
+{
+  sc_oclog_current(&oc_log, (uint16_t)(a > 0xFFFFu ? 0xFFFFu : a), (uint16_t)(b > 0xFFFFu ? 0xFFFFu : b));
+}
+
+/* 20007: called once at the rising edge of the board's battery trip */
+void closed_loop_note_bat_oc(unsigned int a, unsigned int b, uint16_t trip_level)
+{
+  sc_oclog_trip(&oc_log, (uint16_t)a, (uint16_t)b, trip_level, tel_count, cl_samples,
+                Robot_Motor_TargetSpeedUSB[0], Robot_Motor_TargetSpeedUSB[1], cl_mode);
+}
+
+uint16_t i2c2_register(uint8_t reg, uint8_t *handled);   /* device_robot_motor_i2c.c */
+
 /* reply builder for registers >= 100 (ADC ISR); 0x8000 = unsupported */
 uint16_t closed_loop_register(uint8_t reg)
 {
@@ -282,7 +331,22 @@ uint16_t closed_loop_register(uint8_t reg)
     case 132: return tel_count;
     case 134: return tel_dt_max;
     case 136: return (uint16_t)tel_flip;
+    /* 20007 */
+    case 225: return oc_log.trips;
+    case 227: return tel_oc_age;
+    case 229: return oc_log.loop_at;
+    case 231: return oc_log.bat[0];
+    case 233: return oc_log.bat[1];
+    case 235: return (uint16_t)oc_log.u[0];
+    case 237: return (uint16_t)oc_log.u[1];
+    case 239: return sc_oclog_peak_read(&oc_log, 0);
+    case 241: return sc_oclog_peak_read(&oc_log, 1);
+    case 243: return (uint16_t)(((uint16_t)(cl_oc.in_window > 127u ? 127u : cl_oc.in_window) << 8) | cl_oc.state);
+    case 223: return oc_log.info;
+    case 245: return CL_SPEED_TEL_SHIFT;
   }
+  v = i2c2_register(reg, &handled);
+  if (handled) return v;
   v = fwp_register(reg, &handled);
   return handled ? v : 0x8000u;
 }

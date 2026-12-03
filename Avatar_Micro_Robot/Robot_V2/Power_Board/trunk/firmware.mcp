@@ -77,6 +77,8 @@ file_049=devices
 file_050=closed_loop_control
 file_051=devices
 file_052=closed_loop_control
+file_053=devices
+file_054=devices
 [GENERATED_FILES]
 file_000=no
 file_001=no
@@ -131,6 +133,8 @@ file_049=no
 file_050=no
 file_051=no
 file_052=no
+file_053=no
+file_054=no
 [OTHER_FILES]
 file_000=no
 file_001=no
@@ -185,6 +189,8 @@ file_049=no
 file_050=no
 file_051=no
 file_052=no
+file_053=no
+file_054=no
 [FILE_INFO]
 file_000=src\main.c
 file_001=src\SA1xLibrary\SA_API.c
@@ -239,6 +245,8 @@ file_049=src\fw_params.c
 file_050=closed_loop_control\speed_ctrl.c
 file_051=src\fw_params.h
 file_052=closed_loop_control\speed_ctrl.h
+file_053=src\i2c2_jobs.c
+file_054=src\i2c2_jobs.h
 [SUITE_INFO]
 suite_guid={9BCCB495-CD65-480A-BA76-63D8E78B117F}
 suite_state=-omf=elf
