@@ -1,0 +1,11 @@
+# Power-board releases built from this repository (./build.sh check, ./build.sh verify-all).
+# Each line: BuildNO  semver  build date (regs 80/82)  source hash (regs 76/78)  md5 of the CRLF hex  release name
+# The source hash is a sha256 over the trunk's .c/.h/.s files and firmware.mcp, so the line belongs to exactly one
+# source state; verify-all finds the commit with that source and rebuilds it.
+20003  2.0.3  2026-11-19  6a69e4ac  059068ad535e28c0bc9ae736637ea2f2  v2.0.3
+20004  2.0.4  2026-11-19  94f00458  75b3459fde164bbf3dcaefab98ce6c44  v2.0.4
+20005  2.0.5  2026-11-20  0242d8b9  0cb04848214ee82f30cb8f0872db96c5  v2.0.5
+20006  2.0.6  2026-11-20  9e2b112c  cadebbff90affa6a26dda32ac2733d36  v2.0.6
+20007  2.0.7  2026-11-23  5c3ef2ae  c00a3d7d7a41feb553d0041feb5284dd  v2.0.7
+20008  2.0.8  2026-11-23  891ec7d0  2ec234859bf52eb7a62f23fb2c5c497f  v2.0.8-rc1
+20008  2.0.8  2026-11-23  c1baf576  4788296ffa6645356ba19bf387343c08  v2.0.8-rc2

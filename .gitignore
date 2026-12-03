@@ -7,3 +7,7 @@
 
 #hex file before it is renamed
 firmware.hex
+
+# build.sh output and host-test byproducts
+/out/
+__pycache__/
