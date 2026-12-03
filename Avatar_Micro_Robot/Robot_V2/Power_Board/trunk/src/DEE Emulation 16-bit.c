@@ -339,6 +339,11 @@ int PackEE(unsigned char bank)
         }
     }
 
+    // 20005: erase the target first. A reset during an earlier pack can leave
+    // it partly programmed with its status still "available"; programming
+    // over that ANDs old and new data and the pack fails verify for good.
+    ErasePage(bank, packedPage);
+
     // Point to first location in packed page
     TBLPAG = DEE_PAGE_TBL(bank, packedPage);
     packedOffset = DEE_PAGE_OFFSET(bank, packedPage);
@@ -536,6 +541,13 @@ unsigned char DataEEInit(void)
         //If one active page, do nothing
         else if(pageCnt == 1)
         {
+            // 20005: a reset after the write that filled the page but before
+            // its pack completed leaves a full page; DataEEWrite would then
+            // refuse every write (pack skipped) until the chip is erased.
+            if(!GetNextAvailCount(bank))
+            {
+                PackEE(bank);
+            }
             TBLPAG = savedTBLPAG;
             continue;
         }
@@ -729,6 +741,22 @@ unsigned char DataEEWrite(unsigned int data, unsigned int addr)
 
     dataEEFlags.val = dataEEFlags_sh;       //Restore status flags
     nextLoc = GetNextAvailCount(bank);
+
+    if(!nextLoc)
+    {
+        // 20005: full page left by an interrupted pack: pack now and retry once
+        PackEE(bank);
+        for (currentPage = 0;
+             (currentPage < NUM_DATA_EE_PAGES) &&
+             (GetPageStatus(bank, currentPage, STATUS_CURRENT) == PAGE_NOT_CURRENT);
+             currentPage++) {}
+        if (currentPage < NUM_DATA_EE_PAGES)
+        {
+            TBLPAG = DEE_PAGE_TBL(bank, currentPage);
+            pmOffset = DEE_PAGE_OFFSET(bank, currentPage);
+            nextLoc = GetNextAvailCount(bank);
+        }
+    }
 
     if(!nextLoc)
     {

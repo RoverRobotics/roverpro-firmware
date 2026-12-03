@@ -7,6 +7,8 @@
  *     effort, the controllers are held reset and their output is unused
  *   - LOW_SPEED / DECEL_AFTER_LOW_SPEED: speed_ctrl.c per drive side
  * The flipper stays open loop in every mode.
+ * 20005: every parameter is read through fwp_get() (never out of bounds);
+ * regs 148/150/152 boot diagnostics.
  *
  * Host byte -> setpoint (closed loop only):
  *   d = byte - 125 (-125..125),  v_sp [ERPM] = d * SP_SCALE / 10
@@ -70,30 +72,30 @@ void closed_loop_apply_params(void)
   uint8_t i;
   for (i = 0; i < 2; i++) {
     sc_gains_t *g = &cl_gains[i];
-    g->kp = fwp_val[FWP_KP] * 1.0e-4f;
-    g->ki = fwp_val[FWP_KI] * 1.0e-3f;
-    g->ks = fwp_val[i == CL_LEFT ? FWP_KS_L : FWP_KS_R] * 0.1f;
-    g->ks_rev = fwp_val[i == CL_LEFT ? FWP_KS_L_REV : FWP_KS_R_REV] * 0.1f;
-    g->kv = fwp_val[i == CL_LEFT ? FWP_KV_L : FWP_KV_R] * 1.0e-5f;
-    g->i_max = (float)fwp_val[FWP_I_MAX];
-    g->u_max = (float)fwp_val[FWP_U_MAX];
-    g->alpha = fwp_val[FWP_MEAS_ALPHA] * 1.0e-3f;
-    g->accel = (float)fwp_val[FWP_SP_ACCEL];
-    g->decel = (float)fwp_val[FWP_SP_DECEL];
-    g->tach_fault_u = (float)fwp_val[FWP_TACH_FAULT_U];
-    g->tach_fault_n = fwp_val[FWP_TACH_FAULT_MS] / 10u;
-    g->ilim = fwp_val[i == CL_LEFT ? FWP_ILIM_L : FWP_ILIM_R];
+    g->kp = fwp_get(FWP_KP) * 1.0e-4f;
+    g->ki = fwp_get(FWP_KI) * 1.0e-3f;
+    g->ks = fwp_get(i == CL_LEFT ? FWP_KS_L : FWP_KS_R) * 0.1f;
+    g->ks_rev = fwp_get(i == CL_LEFT ? FWP_KS_L_REV : FWP_KS_R_REV) * 0.1f;
+    g->kv = fwp_get(i == CL_LEFT ? FWP_KV_L : FWP_KV_R) * 1.0e-5f;
+    g->i_max = (float)fwp_get(FWP_I_MAX);
+    g->u_max = (float)fwp_get(FWP_U_MAX);
+    g->alpha = fwp_get(FWP_MEAS_ALPHA) * 1.0e-3f;
+    g->accel = (float)fwp_get(FWP_SP_ACCEL);
+    g->decel = (float)fwp_get(FWP_SP_DECEL);
+    g->tach_fault_u = (float)fwp_get(FWP_TACH_FAULT_U);
+    g->tach_fault_n = fwp_get(FWP_TACH_FAULT_MS) / 10u;
+    g->ilim = fwp_get(i == CL_LEFT ? FWP_ILIM_L : FWP_ILIM_R);
   }
-  IC_SetTimeout(kIC01, fwp_val[FWP_TACH_STALE_MS]);
-  IC_SetTimeout(kIC02, fwp_val[FWP_TACH_STALE_MS]);
+  IC_SetTimeout(kIC01, fwp_get(FWP_TACH_STALE_MS));
+  IC_SetTimeout(kIC02, fwp_get(FWP_TACH_STALE_MS));
 }
 
 void closed_loop_control_init(void)
 {
   // F4: stale-tach timeout, now FWP_TACH_STALE_MS (default 250 -> 1000
   // Timer4 ticks @3.95 kHz = ~253 ms, as 20003).
-  IC_Init(kIC01, M1_TACHO_RPN, fwp_val[FWP_TACH_STALE_MS]);
-  IC_Init(kIC02, M2_TACHO_RPN, fwp_val[FWP_TACH_STALE_MS]);
+  IC_Init(kIC01, M1_TACHO_RPN, fwp_get(FWP_TACH_STALE_MS));
+  IC_Init(kIC02, M2_TACHO_RPN, fwp_get(FWP_TACH_STALE_MS));
   closed_loop_apply_params();
   sc_reset(&cl_side[CL_LEFT], &cl_gains[CL_LEFT]);
   sc_reset(&cl_side[CL_RIGHT], &cl_gains[CL_RIGHT]);
@@ -148,7 +150,7 @@ void handle_closed_loop_control(unsigned int OverCurrent)
     if (cur < 0) cur = 0;
     if (cur > 0xFFFF) cur = 0xFFFF;
     sp_cmd = (float)((i == CL_LEFT ? desired_velocity_left : desired_velocity_right) / 8)
-             * (float)fwp_val[FWP_SP_SCALE] * 0.1f;
+             * (float)fwp_get(FWP_SP_SCALE) * 0.1f;
     u = sc_step(&cl_side[i], &cl_gains[i], sp_cmd, v, ts, (uint16_t)cur, stop);
     closed_loop_effort[i] = sat16(u);
 
@@ -172,7 +174,7 @@ void handle_closed_loop_control(unsigned int OverCurrent)
   if (OverCurrent) faults |= CL_FAULT_BAT_OC;
   if (cl_lowv) faults |= CL_FAULT_LOWV;
   if (cl_overrun) faults |= CL_FAULT_OVERRUN;
-  if (fwp_status & FWP_S_FALLBACK) faults |= CL_FAULT_PARAM_FALLBACK;
+  if (fwp_status & FWP_S_FALLBACK) faults |= CL_FAULT_PARAM_FALLBACK;   /* 20005: incl. EE_FAIL, GUARD */
   if (cl_comms_lost) faults |= CL_FAULT_COMMS;
   if (cl_active) faults |= CL_FAULT_CL_ACTIVE;
   tel_faults = faults;
@@ -229,7 +231,7 @@ void closed_loop_comms_ok(void)
 
 int flipper_apply_min_effort(int effort)
 {
-  int m = (int)fwp_val[FWP_FLIPPER_MIN];
+  int m = (int)fwp_get(FWP_FLIPPER_MIN);
   if (m == 0 || effort == 0) return effort;
   if (effort > 0 && effort < m) return m;
   if (effort < 0 && effort > -m) return -m;
@@ -238,16 +240,21 @@ int flipper_apply_min_effort(int effort)
 
 void closed_loop_note_voltage(unsigned int a, unsigned int b)
 {
-  uint16_t t = fwp_val[FWP_LOWV_WARN];
+  uint16_t t = fwp_get(FWP_LOWV_WARN);
   cl_lowv = t != 0 && (a < t || b < t);
 }
 
 uint16_t fw_capabilities(void)
 {
   uint16_t c = FW_CAPABILITIES | CAP_EXT_CAPS;
-  if (fwp_val[FWP_TACH_STALE_MS] != 250u) c &= ~CAP_TACH_TIMEOUT_250MS;
+  if (fwp_get(FWP_TACH_STALE_MS) != 250u) c &= ~CAP_TACH_TIMEOUT_250MS;
   return c;
 }
+
+/* 20005: device_robot_motor.c */
+extern uint16_t boot_abnormal_resets;
+extern uint16_t boot_last_trap;
+uint16_t boot_rcon_register(void);
 
 /* reply builder for registers >= 100 (ADC ISR); 0x8000 = unsupported */
 uint16_t closed_loop_register(uint8_t reg)
@@ -256,6 +263,9 @@ uint16_t closed_loop_register(uint8_t reg)
   uint16_t v;
   switch (reg) {
     case 100: return FW_CAPABILITIES2;
+    case 148: return boot_rcon_register();             /* 20005 */
+    case 150: return boot_abnormal_resets & 0x7FFFu;   /* 20005 */
+    case 152: return boot_last_trap;                   /* 20005 */
     case 110: return cl_mode;
     case 112: return tel_faults;
     case 114: return tel_sticky;

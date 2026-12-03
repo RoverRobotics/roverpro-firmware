@@ -11,6 +11,7 @@
 #include "../closed_loop_control/core/InputCapture.h"
 #include "fw_version.h"
 #include "fw_params.h"
+#include "boot_diag.h"   // 20005
 #include <math.h>
 
 #define XbeeTest
@@ -239,6 +240,9 @@ unsigned int adc_test_reg = 0;
 	static uint8_t link_arm_count=0;
 	uint16_t link_uart_error_count=0;   // reg 94: OERR + FERR events (saturating)
 	uint16_t link_frame_reject_count=0; // reg 96: bad checksum / range / all-zero / timeout aborts (saturating)
+	// 20005: armed 230 only requests the reset; the main loop executes it
+	// between passes, so it can never cut a DEE write, pack or save short.
+	volatile uint8_t link_reset_pending=0;
 
 	// F3: flipper calibration result, reg 98 (low byte)
 	#define FLIPPER_CAL_NONE          0  // no calibration since boot
@@ -309,11 +313,49 @@ void ClearCurrentCtrlData(int Channel)
 
 }
 
+// 20005: boot diagnostics, regs 148/150/152 (boot_diag.h).  handle_power_bus()
+// clears RCON, so it is latched here first.  The persistent variables are not
+// touched by the C start-up code: they survive WDT/trap/software resets.
+uint16_t boot_rcon=0;
+uint16_t boot_abnormal_resets __attribute__((persistent));
+uint16_t boot_trap_code __attribute__((persistent));
+uint16_t boot_last_trap=0;
+
+static void boot_record_cause(void)
+{
+  boot_rcon=RCON;
+  boot_diag_record(boot_rcon,&boot_abnormal_resets,&boot_trap_code,&boot_last_trap);
+}
+
+uint16_t boot_rcon_register(void)
+{
+  return boot_diag_rcon_reg(boot_rcon);
+}
+
+// 20005: traps used to reach the default vector (silent reset). Record the
+// cause for reg 152, then reset as before.
+void __attribute__((interrupt, no_auto_psv)) _OscillatorFail(void)
+{
+  INTCON1bits.OSCFAIL=0; boot_trap_code=BOOT_TRAP_OSC; asm volatile("RESET");
+}
+void __attribute__((interrupt, no_auto_psv)) _AddressError(void)
+{
+  INTCON1bits.ADDRERR=0; boot_trap_code=BOOT_TRAP_ADDR; asm volatile("RESET");
+}
+void __attribute__((interrupt, no_auto_psv)) _StackError(void)
+{
+  INTCON1bits.STKERR=0; boot_trap_code=BOOT_TRAP_STACK; asm volatile("RESET");
+}
+void __attribute__((interrupt, no_auto_psv)) _MathError(void)
+{
+  INTCON1bits.MATHERR=0; boot_trap_code=BOOT_TRAP_MATH; asm volatile("RESET");
+}
+
 void DeviceRobotMotorInit()
 {
 //local variables
 
-
+  boot_record_cause();   // 20005: before anything clears RCON
   
   block_ms(100);
   ClrWdt();
@@ -358,14 +400,19 @@ void DeviceRobotMotorInit()
 	initialize_i2c3_registers();
 
   //read flipper position from flash, and put it into a module variable
+  ClrWdt();   // 20005: every init step below starts with a fresh WDT period
   read_stored_angle_offset();
+  ClrWdt();
 
   // 20004: parameter table from DEE bank 1 (after DataEEInit above);
   // defaults + reg 104 status bits if absent, CRC/layout/range bad
+  // 20005: also DEE init/read errors and unstable reads -> defaults
   fwp_load();
+  ClrWdt();
 
   //init variables for closed loop control
   closed_loop_control_init();
+  ClrWdt();
 
 }
 
@@ -482,6 +529,20 @@ void Device_MotorController_Process()
   {
     closed_loop_apply_params();
   }
+  // 20005: a RAM value outside its bounds goes back to its default
+  // (reg 104 bit 8, loop fault bit 11)
+  if(fwp_guard())
+  {
+    closed_loop_apply_params();
+  }
+  // 20005: armed 230 from the RX ISR, executed here so no DEE operation is cut
+  if(link_reset_pending)
+  {
+    PWM1Duty(0);
+    PWM2Duty(0);
+    PWM3Duty(0);
+    asm volatile("RESET");
+  }
 
   IC_UpdatePeriods();
 // 	I2C2Update();
@@ -583,7 +644,7 @@ void Device_MotorController_Process()
  	{
  		CurrentProtectionTimerExpired=True;
  	}
- 	if(USBTimeOutTimerCount>=(long)fwp_val[FWP_WATCHDOG_MS])	// 20004: was USBTimeOutTimer (333)
+ 	if(USBTimeOutTimerCount>=(long)fwp_get(FWP_WATCHDOG_MS))	// 20004: was USBTimeOutTimer (333); 20005: bounded read
  	{
  	 	USBTimeOutTimerExpired=True;
  	}
@@ -819,7 +880,7 @@ void Device_MotorController_Process()
 		//set at 10A per side
 		// 20004: threshold is FWP_BAT_OC_TRIP (default 512, may only be lowered);
 		// reset level 2/3 of it (341 for 512, as before)
-		if( ((temp1 >> ShiftBits) >= (long)fwp_val[FWP_BAT_OC_TRIP]) || ( (temp2 >> ShiftBits) >= (long)fwp_val[FWP_BAT_OC_TRIP]))
+		if( ((temp1 >> ShiftBits) >= (long)fwp_get(FWP_BAT_OC_TRIP)) || ( (temp2 >> ShiftBits) >= (long)fwp_get(FWP_BAT_OC_TRIP)))
 		{
 			//Cell_Ctrl(Cell_A,Cell_OFF);
  			//Cell_Ctrl(Cell_B,Cell_OFF);
@@ -840,7 +901,7 @@ void Device_MotorController_Process()
 
 		}
 		//
-		else if( ((temp1 >> ShiftBits) <= (long)fwp_val[FWP_BAT_OC_TRIP]*2/3) || ( (temp2 >> ShiftBits) <= (long)fwp_val[FWP_BAT_OC_TRIP]*2/3))
+		else if( ((temp1 >> ShiftBits) <= (long)fwp_get(FWP_BAT_OC_TRIP)*2/3) || ( (temp2 >> ShiftBits) <= (long)fwp_get(FWP_BAT_OC_TRIP)*2/3))
 		{
 			overcurrent_counter = 0;
 		}
@@ -3258,7 +3319,7 @@ static void link_handle_command(uint8_t cmd, uint8_t val, int motors_neutral)
 				Xbee_Calibration=1;       // executed by the main loop
 				break;
 			case P1_Restart:
-				asm volatile("RESET");
+				link_reset_pending=1;     // 20005: executed by the main loop
 				break;
 			case FWP_CMD_SAVE:
 				fwp_request_save();       // executed by the main loop
@@ -3633,7 +3694,26 @@ void calibrate_flipper_angle_sensor(void)
 // Each write may stall the CPU for a flash program/pack: clear the WDT around it.
 uint16_t fwp_ee_read(uint16_t addr)
 {
+  ClrWdt();   // 20005: each read searches a whole 512-word page
   return DataEERead(addr);
+}
+
+// 20005: DEE state for fw_params.c
+uint8_t fwp_ee_init(void)
+{
+  uint8_t r;
+  ClrWdt();
+  r = DataEEInit();
+  ClrWdt();
+  return r;
+}
+
+uint8_t fwp_ee_error(void)
+{
+  uint8_t e = dataEEFlags.expiredPage || dataEEFlags.packBeforeInit || dataEEFlags.packSkipped ||
+              dataEEFlags.IllegalAddress || dataEEFlags.pageCorrupt || dataEEFlags.writeError;
+  dataEEFlags.val = 0;
+  return e;
 }
 
 uint8_t fwp_ee_write(uint16_t val, uint16_t addr)

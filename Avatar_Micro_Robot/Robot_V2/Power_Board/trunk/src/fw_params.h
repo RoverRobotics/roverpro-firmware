@@ -75,7 +75,9 @@ enum {
 #define FWP_S_RANGE_FAIL     0x0010u  /* stored value out of bounds: defaults */
 #define FWP_S_DIRTY          0x0020u  /* RAM differs from the stored table */
 #define FWP_S_SAVE_FAIL      0x0040u  /* last save failed            */
-#define FWP_S_FALLBACK       (FWP_S_CRC_FAIL | FWP_S_LAYOUT_FAIL | FWP_S_RANGE_FAIL)
+#define FWP_S_EE_FAIL        0x0080u  /* 20005: DEE init/read error or unstable read at boot: defaults */
+#define FWP_S_GUARD          0x0100u  /* 20005: a live value was out of bounds and was reset to its default */
+#define FWP_S_FALLBACK       (FWP_S_CRC_FAIL | FWP_S_LAYOUT_FAIL | FWP_S_RANGE_FAIL | FWP_S_EE_FAIL | FWP_S_GUARD)
 
 /* reg 138 low byte: last save result */
 #define FWP_SAVE_NONE        0u
@@ -96,6 +98,12 @@ void     fwp_load(void);
 uint8_t  fwp_save(void);
 uint8_t  fwp_service(void);          /* returns 1 when values changed */
 uint16_t fwp_crc16(uint16_t crc, uint16_t word);
+uint8_t  fwp_guard(void);            /* 20005: out-of-range RAM values -> default; returns 1 if it fixed any */
+
+/* 20005: the value a consumer must use.  Never out of bounds: a value
+ * outside [min,max] reads as the default (no side effect, ISR safe);
+ * fwp_guard() in the main loop then repairs RAM and sets FWP_S_GUARD. */
+uint16_t fwp_get(uint8_t id);
 
 /* UART RX ISR */
 void     fwp_link_frame(uint8_t cmd, uint8_t val, int motors_neutral);
@@ -109,5 +117,8 @@ uint16_t fwp_register(uint8_t reg, uint8_t *handled);
 /* storage hooks, provided by the platform (DEE on the robot, a fake on the host) */
 uint16_t fwp_ee_read(uint16_t addr);
 uint8_t  fwp_ee_write(uint16_t val, uint16_t addr);
+uint8_t  fwp_ee_init(void);          /* 20005: DataEEInit(), 0 = ok */
+uint8_t  fwp_ee_error(void);         /* 20005: != 0 if the DEE reported an error since the last call (clears it);
+                                        "address never written" is not an error */
 
 #endif

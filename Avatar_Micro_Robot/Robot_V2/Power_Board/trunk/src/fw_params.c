@@ -1,5 +1,5 @@
 /*
- * fw_params.c -- see fw_params.h.  No hardware access; storage goes through
+ * fw_params.c -- see fw_params.h.  20005: DEE-checked load, fwp_get/fwp_guard.  No hardware access; storage goes through
  * fwp_ee_read()/fwp_ee_write() so tools/hosttest can compile this file.
  *
  * Defaults: everything that existed in 20003 keeps its 20003 value
@@ -117,48 +117,111 @@ uint8_t fwp_set(uint8_t id, uint16_t v)
   return FWP_W_OK;
 }
 
-/* Boot: use the stored table only if layout, CRC and every bound check
- * pass; otherwise defaults, with the reason in fwp_status. */
+/* 20005: read words [first, first+n) twice; 0 only if the DEE reported no
+ * error and both passes agree (a flash read under a bad supply or a DEE in
+ * an unexpected state must not become a live table). */
+static uint8_t fwp_read_stable(uint16_t first, uint8_t n, uint16_t *out)
+{
+  uint8_t i, pass;
+  uint16_t w;
+  for (pass = 0; pass < 2; pass++) {
+    for (i = 0; i < n; i++) {
+      w = fwp_ee_read(first + i);
+      if (pass == 0) out[i] = w;
+      else if (out[i] != w) return 1;
+    }
+    if (fwp_ee_error()) return 1;
+  }
+  return 0;
+}
+
+static uint8_t fwp_read_retry(uint16_t first, uint8_t n, uint16_t *out)
+{
+  if (!fwp_read_stable(first, n, out)) return 0;
+  return fwp_read_stable(first, n, out);
+}
+
+/* Boot: use the stored table only if the DEE initialises and reads without
+ * error (twice, identical), and layout, CRC and every bound check pass;
+ * otherwise defaults, with the reason in fwp_status.  Defaults are in RAM
+ * before the first DEE access, so no path leaves zeros or a partial table. */
 void fwp_load(void)
 {
-  uint16_t tmp[FWP_COUNT];
-  uint16_t layout, crc;
+  uint16_t tmp[FWP_COUNT + 2];       /* [0] layout, [1..COUNT] values, [COUNT+1] CRC */
   uint8_t i;
 
   fwp_status = 0;
   fwp_saved_valid = 0;
   for (i = 0; i < FWP_COUNT; i++) fwp_val[i] = fwp_meta[i].def;
 
-  layout = fwp_ee_read(FWP_EE_BASE);
-  if (layout == 0xFFFFu) {                /* never saved (or erased) */
+  (void)fwp_ee_error();              /* drop flags left by earlier DEE users */
+  if (fwp_ee_init() != 0 && fwp_ee_init() != 0) {
+    fwp_status |= FWP_S_EE_FAIL;
+    goto out;
+  }
+  if (fwp_read_retry(FWP_EE_BASE, 1, tmp)) {
+    fwp_status |= FWP_S_EE_FAIL;
+    goto out;
+  }
+  if (tmp[0] == 0xFFFFu) {           /* never saved (or erased) */
     fwp_status |= FWP_S_NO_TABLE;
-    fwp_update_dirty();
-    return;
+    goto out;
   }
-  if (layout != FWP_LAYOUT_WORD) {
+  if (tmp[0] != FWP_LAYOUT_WORD) {
     fwp_status |= FWP_S_LAYOUT_FAIL;
-    fwp_update_dirty();
-    return;
+    goto out;
   }
-  for (i = 0; i < FWP_COUNT; i++) tmp[i] = fwp_ee_read(FWP_EE_BASE + 1u + i);
-  crc = fwp_ee_read(FWP_EE_BASE + 1u + FWP_COUNT);
-  if (crc != fwp_table_crc(tmp)) {
+  if (fwp_read_retry(FWP_EE_BASE, FWP_COUNT + 2, tmp)) {
+    fwp_status |= FWP_S_EE_FAIL;
+    goto out;
+  }
+  if (tmp[0] != FWP_LAYOUT_WORD) {   /* changed between the two reads */
+    fwp_status |= FWP_S_EE_FAIL;
+    goto out;
+  }
+  if (tmp[FWP_COUNT + 1] != fwp_table_crc(tmp + 1)) {
     fwp_status |= FWP_S_CRC_FAIL;
-    fwp_update_dirty();
-    return;
+    goto out;
   }
   for (i = 0; i < FWP_COUNT; i++) {
-    if (tmp[i] < fwp_meta[i].min || tmp[i] > fwp_meta[i].max) {
+    if (tmp[1 + i] < fwp_meta[i].min || tmp[1 + i] > fwp_meta[i].max) {
       fwp_status |= FWP_S_RANGE_FAIL;
-      fwp_update_dirty();
-      return;
+      goto out;
     }
   }
-  for (i = 0; i < FWP_COUNT; i++) fwp_val[i] = tmp[i];
-  fwp_saved_crc = crc;
+  for (i = 0; i < FWP_COUNT; i++) fwp_val[i] = tmp[1 + i];
+  fwp_saved_crc = tmp[FWP_COUNT + 1];
   fwp_saved_valid = 1;
   fwp_status |= FWP_S_LOADED;
+out:
+  (void)fwp_guard();                 /* last word on what goes live */
   fwp_update_dirty();
+}
+
+/* 20005 */
+uint16_t fwp_get(uint8_t id)
+{
+  uint16_t v;
+  if (id >= FWP_COUNT) return 0;
+  v = fwp_val[id];
+  if (v < fwp_meta[id].min || v > fwp_meta[id].max) return fwp_meta[id].def;
+  return v;
+}
+
+uint8_t fwp_guard(void)
+{
+  uint8_t i, fixed = 0;
+  for (i = 0; i < FWP_COUNT; i++) {
+    if (fwp_val[i] < fwp_meta[i].min || fwp_val[i] > fwp_meta[i].max) {
+      fwp_val[i] = fwp_meta[i].def;
+      fixed = 1;
+    }
+  }
+  if (fixed) {
+    fwp_status |= FWP_S_GUARD;
+    fwp_update_dirty();
+  }
+  return fixed;
 }
 
 /* Values first, then layout, CRC last: an interrupted save fails the CRC at
@@ -167,7 +230,11 @@ void fwp_load(void)
 uint8_t fwp_save(void)
 {
   uint8_t i, err = 0;
-  uint16_t crc = fwp_table_crc(fwp_val);
+  uint16_t crc;
+
+  (void)fwp_guard();                 /* 20005: never store an out-of-range value */
+  (void)fwp_ee_error();
+  crc = fwp_table_crc(fwp_val);
 
   for (i = 0; i < FWP_COUNT; i++) err |= fwp_ee_write(fwp_val[i], FWP_EE_BASE + 1u + i);
   err |= fwp_ee_write(FWP_LAYOUT_WORD, FWP_EE_BASE);
@@ -182,6 +249,7 @@ uint8_t fwp_save(void)
         fwp_ee_read(FWP_EE_BASE + 1u + FWP_COUNT) != crc) fwp_save_result = FWP_SAVE_VERIFY_ERR;
     for (i = 0; i < FWP_COUNT; i++)
       if (fwp_ee_read(FWP_EE_BASE + 1u + i) != fwp_val[i]) fwp_save_result = FWP_SAVE_VERIFY_ERR;
+    if (fwp_ee_error()) fwp_save_result = FWP_SAVE_VERIFY_ERR;   /* 20005 */
   }
   if (fwp_save_result == FWP_SAVE_OK) {
     fwp_saved_crc = crc;
