@@ -256,3 +256,9 @@ published driver should stay on 1.0.9/2.0.0. The handshake a driver should use i
 - [docs/battery-overcurrent.md](docs/battery-overcurrent.md): trip, back-off, latch, logging
 - [docs/fan-and-i2c2.md](docs/fan-and-i2c2.md): fan controller, I2C2 job engine
 - [docs/build.md](docs/build.md): how the reproducible build was established
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Files from Microchip (the USB stack,
+device headers and linker scripts, and the plib I2C machine code in `tools/shipped_plib_i2c_shim.s`)
+keep Microchip's licence terms, and the `bootypic` bootloader keeps its own licence; see NOTICE.

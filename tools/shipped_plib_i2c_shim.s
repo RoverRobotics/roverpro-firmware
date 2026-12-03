@@ -1,4 +1,7 @@
-; VERIFICATION SHIM ONLY -- not for production builds.
+; Microchip legacy PIC24 peripheral library (plib) I2C functions, machine code only.
+; Copyright Microchip Technology Inc. Microchip licence terms apply (see NOTICE);
+; for use with Microchip PIC24 devices only. Not covered by the Apache License.
+;
 ; Machine code of the 24 Microchip legacy-plib I2C functions exactly as they
 ; appear in the shipped firmware-20002.hex (PC 0x20C6-0x21B0). The shipped image
 ; was linked against an optimised libpPIC24Fxxx (legacy PIC24 peripheral lib,

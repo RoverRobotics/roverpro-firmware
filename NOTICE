@@ -1,0 +1,15 @@
+Rover Pro power-board firmware
+Copyright 2011-2026 Rover Robotics Inc
+
+The firmware was first developed at RoboteX Inc; its history is kept in this
+repository.
+
+This product includes software developed by Microchip Technology Inc:
+- the Microchip USB stack, the PIC24 device headers and linker scripts, as
+  marked in those files, under Microchip's licence terms in each file;
+- tools/shipped_plib_i2c_shim.s: machine code of 24 I2C functions of the
+  Microchip legacy PIC24 peripheral library (plib), exactly as linked into the
+  shipped firmware. Microchip licence terms apply to it, not the Apache
+  License; it is provided for use with Microchip PIC24 devices only.
+
+bootypic (the bootloader, a git submodule) keeps its own licence.
