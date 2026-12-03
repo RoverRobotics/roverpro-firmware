@@ -34,6 +34,10 @@ Hex files are attached to the GitHub releases of this repository, not committed.
 its BuildNO, source hash and md5, and every line of [release/builds.txt](release/builds.txt) can be rebuilt
 byte-for-byte from its commit (`./build.sh verify-all`, also run by CI).
 
+Each version has a tag (`v2.0.2` … `v2.0.8-rc2`) on the commit that holds exactly its source. The 2.0.x history
+was merged into `release/2.1` as one commit (#36), so the per-build commits, with what changed and why in each
+message, are read through the tags: `git log v2.0.8-rc2`, `git show v2.0.5`, `git diff v2.0.6 v2.0.7`.
+
 | Version | BuildNO | Summary |
 |---|---|---|
 | 2.0.8-rc2 | 20008 | Speed estimate start-up fix. **Recommended 2.0.x build.** |

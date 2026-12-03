@@ -104,7 +104,8 @@ cmd_build() {
 }
 
 repro_commit() {   # the commit that holds the 2.0.2 (build 20002) source
-  git -C "$HERE" log --format=%H --grep='^Power board: 2.0.2 (build 20002)' -1
+  git -C "$HERE" rev-parse -q --verify 'v2.0.2^{commit}' ||
+    git -C "$HERE" log --format=%H --grep='^Power board: 2.0.2 (build 20002)' -1
 }
 
 cmd_repro() {
@@ -152,7 +153,9 @@ cmd_verify_all() {
   have_image
   declare -A seen=()
   # every commit that touched the trunk, newest first; a release is checked from the first commit with its source
-  for c in $(git -C "$HERE" rev-list HEAD -- "$T"); do
+  # tags too: release/2.1 was squash-merged, the per-build commits are reachable through the release tags
+  for c in $(git -C "$HERE" rev-list HEAD --tags -- "$T"); do
+    git -C "$HERE" cat-file -e "$c:$T" 2>/dev/null || continue   # a commit without the trunk (older layout)
     tmp=$(mktemp -d -p "$WORK")
     export_trunk "$tmp" "$c"
     h=$(src_hash "$tmp/trunk")
@@ -161,6 +164,7 @@ cmd_verify_all() {
       verify_one "$tmp" "$h" || fails=$((fails + 1))
     fi
     rm -rf "$tmp"
+    [[ ${#seen[@]} -lt $(grep -vc '^#' "$BUILDS") ]] || break   # every release found
   done
   while read -r _ semver _ h _; do
     [[ -n "${seen[$h]:-}" ]] || { echo "MISSING $semver ($h): no commit with this source"; fails=$((fails + 1)); }
