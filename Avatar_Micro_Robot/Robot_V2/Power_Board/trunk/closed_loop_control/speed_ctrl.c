@@ -74,54 +74,72 @@ void sc_ring_copy(const volatile sc_ring_t *r, sc_edges_t *e)
   for (i = 0; i < e->n; i++) e->ts[i] = r->ts[(uint8_t)(h - i) & (SC_RING_N - 1u)];
 }
 
+/* rc2: 32/16 unsigned division, quotient known to fit 16 bits (DIV.UD on
+ * the PIC24, about 20 cycles; a float division is several hundred) */
+#define SC_ERPM_NUM 1250000ul        /* = SC_ERPM_PER_INV_TICK */
+#if defined(__XC16__)
+#define sc_div_u32_u16(n, d) __builtin_divud((n), (d))
+#else
+#define sc_div_u32_u16(n, d) ((uint16_t)((uint32_t)(n) / (uint16_t)(d)))
+#endif
+
 /* 20008: speed from up to max_edges consecutive edge intervals that end at
- * the newest edge and span at most win ticks (at least one interval).
+ * the newest edge and span at most win ticks.
  * Averaging whole intervals removes the edge-to-edge spacing error of the
  * hall/tach pattern and the 16 us quantisation of a single short period;
- * the window limit keeps the lag bounded at low speed.  With no ring data
- * (fewer than 2 edges since the last reset) the single period is used, as
- * in 20007.  All differences are modulo 2^16 (Timer5 wraps every 1.05 s;
- * every span used is below the 253 ms stale timeout). */
+ * the window limit keeps the lag bounded at low speed.  All differences
+ * are modulo 2^16 (Timer5 wraps every 1.05 s; every span used is below
+ * twice the 253 ms stale timeout).
+ *
+ * 20008 rc2:
+ *  - Every reading comes from edge times in the ring.  The IC period is
+ *    only used for the NONE / BAD states.  A ring with fewer than 2 edges
+ *    gives no reading.  20008-cl fell back to the IC period there, without
+ *    decay; after a reversal from rest that period was the stale interval
+ *    of the ISR and was held until the stale timeout (jack: -39 000 ERPM
+ *    for 0.21 s at a -1408 ERPM setpoint).
+ *  - Two intervals (one full tach cycle) whenever the ring has them, even
+ *    beyond the window, and an even count above that: rise/fall asymmetry
+ *    and a single late edge cancel within a cycle.  At 0.04 m/s one
+ *    interval is 35 ms, so the 40 ms window used to give single intervals
+ *    there (right side on the jack: 25..29 % ripple, consecutive readings
+ *    alternating high/low). */
 uint8_t sc_est(const sc_edges_t *e, uint16_t period, int8_t sign, uint8_t max_edges,
                uint16_t win, uint16_t decay, float *erpm, uint8_t *used)
 {
-  uint8_t k = 1;
-  uint16_t span, age;
-  float v;
+  uint8_t k, kmax;
+  uint16_t span, age, q, qd;
   *used = 0;
-  if (period >= 65534u) {           /* stale, first edge, direction filter: as 20007 */
-    *erpm = 0.0f;
+  *erpm = 0.0f;
+  if (period >= 65534u)             /* stale, first edge, direction filter: as 20007 */
     return SC_TACH_NONE;
-  }
-  if (period < SC_PERIOD_MIN) {
-    *erpm = 0.0f;
+  if (period < SC_PERIOD_MIN)
     return SC_TACH_BAD;
-  }
-  if (max_edges >= SC_RING_N) max_edges = SC_RING_N - 1u;
-  if (e->n >= 2u) {
-    while ((uint8_t)(k + 1u) < e->n && (uint8_t)(k + 1u) <= max_edges &&
-           (uint16_t)(e->ts[0] - e->ts[k + 1u]) <= win) k++;
-    span = (uint16_t)(e->ts[0] - e->ts[k]);
-    if (span < (uint16_t)(k * SC_PERIOD_MIN)) {
-      *erpm = 0.0f;
-      return SC_TACH_BAD;
-    }
-    age = (uint16_t)(e->now - e->ts[0]);
-  } else {
-    k = 1;
-    span = period;
-    age = 0;                        /* no edge time known: no decay */
-  }
-  v = SC_ERPM_PER_INV_TICK * (float)k / (float)span;
+  if (e->n < 2u)                    /* no interval with both edge times known */
+    return SC_TACH_NONE;
+  kmax = (uint8_t)(e->n - 1u);
+  if (max_edges < kmax) kmax = max_edges;
+  if (kmax > SC_RING_N - 1u) kmax = SC_RING_N - 1u;
+  k = kmax < 2u ? 1u : 2u;
+  while ((uint8_t)(k + 2u) <= kmax && (uint16_t)(e->ts[0] - e->ts[k + 2u]) <= win) k += 2u;
+  span = (uint16_t)(e->ts[0] - e->ts[k]);
+  if (span < (uint16_t)(k * SC_PERIOD_MIN))
+    return SC_TACH_BAD;
+  age = (uint16_t)(e->now - e->ts[0]);
+  /* rc2: integer ERPM, rounded (one 32/16 hardware division instead of a
+   * float division; the quotient is at most 62 500 because span >= k * 20) */
+  q = sc_div_u32_u16(SC_ERPM_NUM * k + (span >> 1), span);
   /* no edge for longer than decay/100 mean periods (span / k): the track
    * is slowing down; the speed is at most decay/100 edges per elapsed
-   * time (integer test, one division only when it applies) */
+   * time (integer test, one division only when it applies; then the
+   * quotient is below q) */
   if (decay >= 100u && (uint32_t)age * 100u * k > (uint32_t)span * decay) {
-    float vd = SC_ERPM_PER_INV_TICK * 0.01f * (float)decay / (float)age;
-    if (vd < v) v = vd;
+    qd = sc_div_u32_u16((uint32_t)decay * (SC_ERPM_NUM / 100u) + (age >> 1), age);
+    if (qd < q) q = qd;
   }
   *used = k;
-  *erpm = sign < 0 ? -v : v;
+  *erpm = (float)q;
+  if (sign < 0) *erpm = -*erpm;
   return SC_TACH_OK;
 }
 

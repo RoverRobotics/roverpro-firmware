@@ -120,10 +120,13 @@ typedef struct {
 
 /* 20008: tach edge ring for the multi-edge speed estimate.  The IC ISR
  * pushes the capture time (Timer5, 16 us ticks) of every edge it accepts
- * as a period and resets the ring whenever it reports no period (first
- * edge after stale, direction change and its 5-edge filter).  The main
- * loop takes a copy (IC_edges) with interrupts held off. */
+ * as a period and restarts the ring with the current edge whenever it
+ * reports no period (first edge after stale, direction change and its
+ * 5-edge filter; rc2: the filtered edges too, so the first accepted edge
+ * measures from the edge before it).  The main loop takes a copy
+ * (IC_edges) with interrupts held off. */
 #define SC_RING_N      8u
+#define SC_EST_RC2     1    /* 20008 rc2 estimate rules (see sc_est) */
 typedef struct {
   uint16_t ts[SC_RING_N];   /* capture times, ts[head] newest */
   uint8_t  head;
@@ -139,10 +142,13 @@ typedef struct {
 void    sc_ring_push(volatile sc_ring_t *r, uint16_t capture);
 void    sc_ring_reset(volatile sc_ring_t *r);
 void    sc_ring_copy(const volatile sc_ring_t *r, sc_edges_t *e);   /* caller holds interrupts off */
-/* period as IC_period(); max_edges 1..SC_RING_N-1; win in Timer5 ticks;
- * decay in 1/100: the estimate is bounded by decay/100 edges per "time
- * since the newest edge" once that time exceeds decay/100 mean periods.
- * Returns SC_TACH_*; *used = edges averaged. */
+/* period as IC_period() (NONE / BAD only); max_edges 1..SC_RING_N-1; win
+ * in Timer5 ticks; decay in 1/100: the estimate is bounded by decay/100
+ * edges per "time since the newest edge" once that time exceeds decay/100
+ * mean periods.  rc2: needs 2 edges in the ring; averages 1 interval only
+ * while the ring holds 2 edges, else 2 (beyond win if need be) or an even
+ * count up to max_edges within win.  Returns SC_TACH_*; *used = intervals
+ * averaged. */
 uint8_t sc_est(const sc_edges_t *e, uint16_t period, int8_t sign, uint8_t max_edges,
                uint16_t win, uint16_t decay, float *erpm, uint8_t *used);
 

@@ -119,15 +119,20 @@ void IC1_ISR(void) {
     last_value = current_value;
     
   }
-  else if(recentMotorDirReading != measuredMotorDirection[0]){
-    protectionTimeout = STALL_PROTECTION_CYCLES;
-    periods[0]= UINT_MAX;
-    sc_ring_reset(&edge_ring[0]);   // 20008
-  }
   else{
-    protectionTimeout--;
+    // direction change: 5-edge filter; filtered edge: count down
+    if(recentMotorDirReading != measuredMotorDirection[0]) protectionTimeout = STALL_PROTECTION_CYCLES;
+    else protectionTimeout--;
     periods[0]= UINT_MAX;
-    sc_ring_reset(&edge_ring[0]);   // 20008
+    // 20008 rc2: this edge becomes the reference for the next interval.
+    // Before, last_value stayed at the last accepted edge (before the stop
+    // or the reversal), so the first edge accepted after the filter
+    // reported (now - that edge) mod 2^16: any value, e.g. 32 ticks after
+    // a pause near a multiple of the 1.05 s Timer5 wrap (39 000 ERPM); the
+    // multi-edge estimate then held it until the stale timeout.
+    last_value = current_value;
+    sc_ring_reset(&edge_ring[0]);
+    sc_ring_push(&edge_ring[0], current_value);
   }
   measuredMotorDirection[0] = recentMotorDirReading;
 }
@@ -157,15 +162,13 @@ void IC2_ISR(void) {
     else { periods[1] = newvalue; sc_ring_push(&edge_ring[1], current_value); }  // 20008
     last_value = current_value;
   }
-  else if(recentMotorDirReading != measuredMotorDirection[1]){
-    protectionTimeout = STALL_PROTECTION_CYCLES;
-    periods[1] = UINT_MAX;
-    sc_ring_reset(&edge_ring[1]);   // 20008
-  }
   else{
-    protectionTimeout--;
+    if(recentMotorDirReading != measuredMotorDirection[1]) protectionTimeout = STALL_PROTECTION_CYCLES;
+    else protectionTimeout--;
     periods[1] = UINT_MAX;
-    sc_ring_reset(&edge_ring[1]);   // 20008
+    last_value = current_value;     // 20008 rc2: as in IC1_ISR
+    sc_ring_reset(&edge_ring[1]);
+    sc_ring_push(&edge_ring[1], current_value);
   }
   measuredMotorDirection[1] = recentMotorDirReading;
 }
