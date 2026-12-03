@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [release/2.1]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host tests (gcc, ASan/UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the host test suites on the Power_Board trunk
+        run: tools/hosttest/run_tests.sh
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck the build and test scripts
+        run: shellcheck build.sh docker/build_power_board.sh tools/hosttest/run_tests.sh
+
+  firmware:
+    name: Firmware build (XC16 v1.24), reproducibility
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # repro and verify-all rebuild releases from their commits
+      - name: Build the toolchain image (downloads XC16 v1.24 from Microchip, checked by sha256)
+        run: ./build.sh image
+      - name: 2.0.2 (build 20002) rebuilds byte-identical to the shipped hex
+        run: ./build.sh repro
+      - name: Every release in release/builds.txt rebuilds to its recorded md5
+        run: ./build.sh verify-all
+      - name: Build the working tree and check the image
+        run: |
+          read -r no semver date _ <<< "$(grep -v '^#' release/builds.txt | tail -1)"
+          ./build.sh build "$semver" "$date"
+          ./build.sh hexcheck "out/firmware-$no.hex"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out/firmware-*.*
+          if-no-files-found: error
