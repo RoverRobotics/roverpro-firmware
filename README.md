@@ -1,4 +1,264 @@
-firmware
-========
+# Rover Pro firmware
 
-Firmware
+Firmware for the Rover Robotics **Rover Pro** power board (Microchip PIC24FJ256GB106). The board drives the two track
+motors and the flipper motor, measures their speed and current, switches the power bus between the two battery packs,
+talks to the batteries and the fan controller over I2C/SMBus, and takes commands from the robot computer over a serial
+link.
+
+This branch, `release/2.1`, carries the 2.0.x line of the power-board firmware (builds 20002 to 20008) with its full
+history, a reproducible build, host tests and CI. Older code (1.0.x, 2.0.0 and the other boards of the original Avatar
+robot) is kept as it was.
+
+> [!IMPORTANT]
+> Firmware 2.0.3 and later must be used with a ROS 2 driver that recognises them (capability handshake on registers
+> 1, 40 and 84, parameter layout check on register 102). With an older driver, track speed reads at half its value and
+> battery data is invalid. See [Firmware and driver compatibility](#firmware-and-driver-compatibility).
+
+## Contents
+
+- [Releases](#releases)
+- [Repository layout](#repository-layout)
+- [Power-board source files](#power-board-source-files)
+- [Building](#building)
+- [Flashing](#flashing)
+- [Serial protocol](#serial-protocol)
+- [Control modes](#control-modes)
+- [Changing the firmware safely](#changing-the-firmware-safely)
+- [Firmware and driver compatibility](#firmware-and-driver-compatibility)
+- [Troubleshooting](#troubleshooting)
+- [Further documentation](#further-documentation)
+
+## Releases
+
+Hex files are attached to the GitHub releases of this repository, not committed. Every release has a manifest with
+its BuildNO, source hash and md5, and every line of [release/builds.txt](release/builds.txt) can be rebuilt
+byte-for-byte from its commit (`./build.sh verify-all`, also run by CI).
+
+| Version | BuildNO | Summary |
+|---|---|---|
+| 2.0.8-rc2 | 20008 | Speed estimate start-up fix. **Recommended 2.0.x build.** |
+| 2.0.8-rc1 | 20008 | Closed-loop precision (multi-edge speed estimate, feedforward terms). Superseded by rc2. |
+| 2.0.7 | 20007 | I2C2 jobs (fan, temperatures, battery A), fan floor, battery-overcurrent back-off, time-based ramp |
+| 2.0.6 | 20006 | Init gate (reg 154), fast reset, flipper offset as a parameter |
+| 2.0.5 | 20005 | Watchdog-safe start-up, checked parameter load, data-EEPROM fixes |
+| 2.0.4 | 20004 | Closed-loop speed control v2, parameter table |
+| 2.0.3 | 20003 | Serial link hardening, tach fixes, identity registers |
+| 2.0.2 | 20002 | Shipped baseline (1.0.9 + build fixes + flipper fix) |
+
+What changed in each build, and why, is in [CHANGELOG.md](CHANGELOG.md). The next build is in progress.
+
+A board reports what it runs: register 40 = BuildNO, registers 72/74 = version, 76/78 = source hash, 80/82 = build
+date. Match the source hash with the release manifest to know exactly which source a board runs.
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `Avatar_Micro_Robot/Robot_V2/Power_Board/trunk/` | **The Rover Pro power-board firmware** (MPLAB 8 project `firmware.mcp`) |
+| `Avatar_Micro_Robot/...` (other folders) | Other boards and older branches of the original Avatar robot; not built for the Rover Pro |
+| `Avatar_Controller/`, `Common/` | Handheld controller firmware and shared code of the original robot |
+| `bootypic/` | Submodule: the bootloader, and the application linker script the firmware is linked with |
+| `build.sh`, `docker/` | Reproducible build in Docker with MPLAB XC16 v1.24 |
+| `tools/hosttest/` | Host tests: the firmware's own C code compiled with gcc, ASan and UBSan |
+| `tools/*.py`, `tools/shipped_plib_i2c_shim.s` | Hex checks and image comparison tools; the plib I2C machine code of the shipped image |
+| `release/builds.txt`, `release/notes/` | Release table (BuildNO, date, source hash, md5) and release notes |
+| `docs/` | Design notes: registers, parameters, closed loop, start-up, battery overcurrent, fan |
+| `.github/workflows/ci.yml` | CI: host tests, ShellCheck, firmware build and reproducibility checks |
+
+## Power-board source files
+
+Paths are relative to `Avatar_Micro_Robot/Robot_V2/Power_Board/trunk/`. The build compiles the `.c` and `.s` files
+listed in `firmware.mcp`, in that order.
+
+| File | What it does |
+|---|---|
+| `src/main.c` | Start-up, then the main loop (`ProcessIO()` → `Device_MotorController_Process()`) |
+| `src/device_robot_motor.c` | Most of the board: initialisation (`MC_Ini`), power bus bring-up (`handle_power_bus`), PWM and H-bridge state machine, motor current and battery-current checks (overcurrent trip), the serial link (RX ISR, frame checks, armed commands, register replies), the open-loop ramp, flipper angle and calibration, fan start-up (`FANCtrlIni`), battery name detection |
+| `src/device_robot_motor.h` | Pin assignments, states, shared declarations |
+| `src/device_robot_motor_loop.c/.h` | Glue between the board and the speed controller: every 10 ms reads the tach, runs `speed_ctrl.c`, applies the effort, fills the loop telemetry registers |
+| `closed_loop_control/speed_ctrl.c/.h` | The drive speed controller (feedforward + PI per side), the multi-edge speed estimate, setpoint slews, tach-fault and battery-overcurrent back-off logic |
+| `closed_loop_control/core/InputCapture.c/.h` | Input-capture ISRs for the motor tach signals: period, direction (DIRO) filter, stale timeout, edge ring for the estimate |
+| `closed_loop_control/PID.c`, `Filters.c` | The pre-2.0.4 controller; still compiled, no longer used |
+| `src/fw_params.c/.h` | Parameter table: ids, defaults and bounds, the 241/242/243 write protocol, save to data EEPROM with layout word and CRC, migration of older tables, runtime guard |
+| `src/fw_version.h` | Firmware identity: BuildNO, version, source hash, capability bits (values come from the generated `fw_version_gen.h`) |
+| `src/boot_diag.h` | Reset-cause bookkeeping (registers 148, 150, 152) |
+| `src/i2c2_jobs.c/.h` | Non-blocking I2C2 job engine: fan controller (MAX6615 at 0x18) temperatures, duty and control, battery A (SBS at 0x0B) |
+| `src/device_robot_motor_i2c.c/.h` | I2C glue: the PIC I2C2 hardware layer for the job engine, fan floor sources, battery B on I2C3 |
+| `src/DEE Emulation 16-bit.c/.h`, `src/Flash Operations.s` | Microchip data-EEPROM emulation in program flash (parameters, flipper offset), with fixes from 2.0.5 |
+| `src/stdfunctions.c` | Busy-wait delays (`block_ms`) and small helpers; clears the watchdog while waiting |
+| `src/interrupt_switch.c/.h` | Interrupt vector dispatch |
+| `src/usb_*.c`, `usb_config.*`, `src/SA1xLibrary/` | USB stack and the SA1x library of the original design; compiled, not used on the Rover Pro serial build |
+| `src/robotex/`, `src/testing.c`, `src/debug_uart.c` | Peripheral helpers, factory test code and a debug UART |
+| `HardwareProfile.h`, `registers.h`, `src/p24FJ256GB106.h` | Board and register definitions |
+
+## Building
+
+You need Docker and git; nothing else is installed on the host. The build runs with `--network none`.
+
+The build does not need the `bootypic` submodule: the toolchain image fetches the pinned bootypic commit itself. (The
+submodule URL uses SSH; to check it out over HTTPS run
+`git -c url."https://github.com/".insteadOf="git@github.com:" submodule update --init`.)
+
+```bash
+git clone -b release/2.1 https://github.com/RoverRobotics/roverpro-firmware.git
+cd roverpro-firmware
+./build.sh image                  # once: toolchain image (downloads XC16 v1.24 from Microchip, checks sha256)
+./build.sh build 2.0.9            # build this tree as version 2.0.9 -> out/firmware-20009.hex + manifest
+```
+
+| Command | What it does |
+|---|---|
+| `./build.sh build SEMVER [YYYY-MM-DD]` | Builds the trunk of the working tree. BuildNO = `a*10000 + bb*100 + cc` for `a.bb.cc`; the date (default today) goes into registers 80/82 and pins `__DATE__`/`__TIME__`, so the same source and date give the same hex |
+| `./build.sh repro` | Rebuilds 2.0.2 (build 20002) from its commit and checks it is byte-identical to the shipped hex |
+| `./build.sh check` | Builds the working tree as the release with the same source hash and compares the md5 |
+| `./build.sh verify-all` | Rebuilds every release in `release/builds.txt` from its commit |
+| `./build.sh hexcheck out/firmware-NNNNN.hex` | Record checksums, memory ranges, BuildNO and parameter layout of a built hex |
+
+Notes:
+
+- **Toolchain.** MPLAB XC16 v1.24 in Free mode: the version `firmware.mcp` names and the last one with the legacy
+  peripheral library the code uses. The build follows `firmware.mcp` the way MPLAB 8 does (file order, include paths,
+  `-O0`, the bootypic application linker script).
+- **plib I2C.** The shipped 20002 image contains an optimised build of 24 legacy-plib I2C functions that the Linux
+  XC16 v1.24 does not have. `tools/shipped_plib_i2c_shim.s` holds exactly that machine code and every build links it,
+  so all releases use the same I2C code as the shipped image.
+- **Source hash.** Registers 76/78 carry a sha256 over the trunk's `.c`, `.h`, `.s` files and `firmware.mcp`, not the
+  git hash, so the same source gives the same hex from any checkout. A build outside `build.sh` (for example from the
+  MPLAB IDE) reports BuildNO 29999 and sets the "uncontrolled build" flag in register 92.
+- **Reserved BuildNOs.** 10009, 20001 and every BuildNO already released are refused by the build, so a new build
+  needs a new version number.
+- **The release hexes were rebuilt from this repository.** The images first flashed on test robots during development
+  had the same machine code, but comments in the source that named internal paths were rewritten for this
+  repository, so their source hashes (registers 76/78) differ from the published releases. Each release note lists
+  both.
+
+## Flashing
+
+The hex is an application image linked for the bootypic layout; it also runs on boards without the bootloader.
+
+**PICkit (MPLAB IPE):** device PIC24FJ256GB106, board powered by the robot (not by the PICkit), load the hex,
+Program, then power-cycle the robot.
+
+> [!WARNING]
+> Programming with a PICkit erases the data-EEPROM emulation area: **saved parameters and the flipper angle offset
+> are lost.** Before flashing, read the offset (register 156 on 2.0.6 and later) and any parameters you changed, and
+> write them back afterwards (parameter id 64 for the offset, then save with cmd 244). Otherwise recalibrate the
+> flippers (cmd 250).
+
+After flashing, check the board answers with the expected identity: register 40 (BuildNO) and registers 76/78 (source
+hash) must match the release manifest. On 2.0.6 and later wait for register 154 = 0x00FF (ready) before reading
+anything else.
+
+Keep the previous hex at hand to roll back. Moving between builds keeps the stored parameter table only when the
+newer build can migrate it (each build since 2.0.7 migrates the tables of earlier 2.0.x builds).
+
+## Serial protocol
+
+UART at 57600 baud, 8N1. The host sends 7-byte frames and the board answers register reads with 5-byte replies.
+
+```
+host -> board   FD  L  R  F  cmd  val  cs      cs = 255 - (L + R + F + cmd + val) % 255
+board -> host   FD  reg  hi  lo  cs            cs = 255 - (reg + hi + lo) % 255, value = (hi << 8) | lo
+```
+
+- `L`, `R`, `F`: left track, right track, flipper; 125 = stop, 0..250 = full reverse..full forward. Bytes above 250
+  and the all-zero frame are rejected.
+- If no valid frame arrives for 333 ms (`WATCHDOG_MS`), the motors stop.
+- A register that a build does not implement answers **0x8000** ("unsupported"); never treat 0x8000 as data.
+
+| cmd | val | Meaning |
+|---|---|---|
+| other | – | motors only (cmd ignored) |
+| 10 | reg | read register `reg`; the board answers with a reply frame |
+| 20 | 0..240 | fan floor for 10 s (2.0.7+); 0 releases |
+| 230 | – | reset the board (armed: 3 identical frames, motors 125) |
+| 240 | 0 / 1 | open loop / firmware closed loop (armed) |
+| 241, 242, 243 | id, hi, lo | write a parameter (three consecutive frames, motors 125) |
+| 244 | 0xA5 | save parameters to data EEPROM (armed) |
+| 245 | 0x5A | parameters to defaults in RAM (armed) |
+| 250 | 250 | store the current flipper angle as the offset (armed) |
+
+Armed commands act only after 3 identical consecutive valid frames with `L = R = F = 125`, and fire once until a
+different frame arrives.
+
+The full register map is in [docs/registers.md](docs/registers.md); the parameters are in
+[docs/parameters.md](docs/parameters.md).
+
+## Control modes
+
+- **Open loop (default):** the track bytes set the PWM duty (`8 x (byte - 125)`, 0..1000 = 0..100 %), reached through
+  the time-based ramp `OL_RAMP` (660 duty/s). The flipper is always open loop.
+- **Firmware closed loop (cmd 240/1):** the track bytes set a speed setpoint, `(byte - 125) x SP_SCALE / 10` ERPM
+  (1 m/s = 14 085 ERPM). Each side runs a feedforward + PI controller every 10 ms on a multi-edge tach estimate. See
+  [docs/closed-loop.md](docs/closed-loop.md).
+
+In both modes a zero command stops at once, the comms watchdog stops the motors, and a battery overcurrent trip
+switches the bridges off (with the back-off described in [docs/battery-overcurrent.md](docs/battery-overcurrent.md)).
+
+## Changing the firmware safely
+
+1. **Branch from `release/2.1`.** Edit the files under `Avatar_Micro_Robot/Robot_V2/Power_Board/trunk/`. A new source
+   file must be added to `firmware.mcp` (`[FILE_INFO]`), because the build follows it.
+2. **Run the host tests:** `tools/hosttest/run_tests.sh`. They compile the real firmware code. Add a test for every
+   behaviour change; the suites show the pattern (extract a function with an `extract_*.py` script, or compile a
+   whole file against stubs and the bus/flash models).
+3. **Check the old builds still reproduce:** `./build.sh repro` and `./build.sh verify-all`. This proves the toolchain
+   and the tooling did not change under you.
+4. **Build with a new version number:** `./build.sh build 2.x.y`, then `./build.sh hexcheck out/firmware-NNNNN.hex`.
+5. **Mind the limits of the chip:**
+   - The code is built at `-O0` with the small code model: calls and branches reach ±32 K words. When the image
+     grows, the link fails (never silently) with a relocation error; `tools/branchscan.py` shows the tightest branches.
+     Files whose calls go out of range can be compiled with `-mlarge-code` (`LARGE_CODE_FILES`).
+   - The main loop and the 1 kHz tick must stay short: the motor control loop runs every 10 ms on a polled tick, and
+     a long pass delays it (register 134 shows the longest loop interval).
+   - Data EEPROM: every full parameter save costs flash wear; the table keeps a layout word and a CRC. When you add
+     parameters, append ids, bump the layout word and add a migration from the previous layout in `fw_params.c`.
+   - Registers: keep the meaning of existing registers. New telemetry goes into free odd registers above 100
+     (even registers 160 and up are parameter readbacks); unknown registers must keep answering 0x8000.
+6. **Test on a robot on a jack before the ground**, with the previous hex at hand, and only then release. Update
+   `CHANGELOG.md`, add a line to `release/builds.txt` and a note in `release/notes/`.
+
+## Firmware and driver compatibility
+
+| Firmware | BuildNO | Driver needed |
+|---|---|---|
+| 1.0.9, 2.0.0 | 10009 | Any Rover Pro driver |
+| 2.0.2 | 20002 | Driver that knows 20002 (doubles the track speed, battery from register 24) |
+| 2.0.3 – 2.0.6 | 20003 – 20006 | Driver with the capability handshake (registers 1, 40, 84) |
+| 2.0.7 | 20007 | As above, plus parameter layout 0x0120 and speed telemetry scale (register 245) |
+| 2.0.8 | 20008 | As above, plus parameter layout 0x012E (ids 32–45) |
+
+The driver update for 2.0.3 and later is being prepared in the Rover Robotics ROS 2 driver
+([roverrobotics_ros2](https://github.com/RoverRobotics/roverrobotics_ros2)). Until it is released, robots on the
+published driver should stay on 1.0.9/2.0.0. The handshake a driver should use is described in
+[docs/registers.md](docs/registers.md#identifying-the-firmware).
+
+## Troubleshooting
+
+| Symptom | Likely cause and what to do |
+|---|---|
+| Board answers 0x8000 to everything except a few registers | It is still starting up (2.0.6+): wait for register 154 = 0x00FF. A cold start takes up to about 20 s |
+| Motors stop every ~0.3 s while driving | Host frames arrive less often than every 333 ms, or are rejected: check register 96 (frame rejects) and 94 (UART errors) |
+| Parameters read their defaults after a reset | Check register 104: NO_TABLE (nothing saved yet), CRC_FAIL / LAYOUT_FAIL / RANGE_FAIL (stored table refused), EE_FAIL (data EEPROM error), MIGRATED (older table converted, save to keep it) |
+| Speed reads half of the real value | Driver does not know the build: it must double registers 2/4 (capability bit 7) |
+| Track stops and will not restart in closed loop | Battery overcurrent latch (register 112 bit 14): send a zero command to clear it, then reduce acceleration or load |
+| A side runs at feedforward only (register 112 bit 0/1) | Tach fault: no tach signal while the effort was high. A stalled track looks the same as a broken sensor |
+| Flipper angle invalid (65535) or wrong after a flash | The flipper offset was erased by the PICkit: write it back (id 64) or recalibrate (cmd 250) |
+| Fan never changes speed (before 2.0.7) | The I2C2 state machine of 2.0.6 and earlier never wrote the fan; use 2.0.7 or later |
+
+## Further documentation
+
+- [CHANGELOG.md](CHANGELOG.md): every build, the problems found, the evidence and the fix
+- [docs/registers.md](docs/registers.md): register map and firmware identification
+- [docs/parameters.md](docs/parameters.md): parameter table, write/save protocol, storage
+- [docs/closed-loop.md](docs/closed-loop.md): speed controller, speed estimate, the 2.0.8 start-up fix
+- [docs/startup-and-reset.md](docs/startup-and-reset.md): start-up sequence, the "parameters read 0" investigation, init gate
+- [docs/battery-overcurrent.md](docs/battery-overcurrent.md): trip, back-off, latch, logging
+- [docs/fan-and-i2c2.md](docs/fan-and-i2c2.md): fan controller, I2C2 job engine
+- [docs/build.md](docs/build.md): how the reproducible build was established
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Files from Microchip (the USB stack,
+device headers and linker scripts, and the plib I2C machine code in `tools/shipped_plib_i2c_shim.s`)
+keep Microchip's licence terms, and the `bootypic` bootloader keeps its own licence; see NOTICE.

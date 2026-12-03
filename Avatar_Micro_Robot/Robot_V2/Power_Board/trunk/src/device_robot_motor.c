@@ -9,6 +9,10 @@
 #include "DEE Emulation 16-bit.h"
 #include "device_robot_motor_loop.h"
 #include "../closed_loop_control/core/InputCapture.h"
+#include "fw_version.h"
+#include "fw_params.h"
+#include "boot_diag.h"   // 20005
+#include "i2c2_jobs.h"   // 20007
 #include <math.h>
 
 #define XbeeTest
@@ -86,6 +90,8 @@ int BATRecoveryTimerExpired=True;	//for initial powering of the power bus
 int BATRecoveryTimerCount=0;
 int closed_loop_control_timer_count = 0;
 int closed_loop_control_timer = 10;
+volatile uint16_t ol_ramp_ms = 0;	// 20007: 1 kHz time base of the open-loop ramp
+static uint8_t control_current_div = 0;	// 20007: ControlCurrent refresh every 4 ms
 int Xbee_FanSpeedTimerEnabled=False;
 int Xbee_FanSpeedTimerExipred=False;
 int Xbee_FanSpeedTimerCount=0;
@@ -162,7 +168,7 @@ int MotorDuty[3]={0,0,0};
 int CurrentSurgeTimes=0;
 int MotorSpeedTargetCoefficient[3];
 float MotorCurrentTargetCoefficient=MotorCurrentTargetCoefficient_Normal;
-float MaxDuty=900.0;
+float MaxDuty=1000.0;
 int MotorRecovering=False;
 int CurrentTooHigh=False;
 long TargetDifference=0;
@@ -180,6 +186,9 @@ int I2C2Channel=Available;
 int I2C3Channel=Available;
 
 unsigned int flipper_angle_offset = 0;
+static unsigned char flipper_offset_stored = 0;   // 20006: DEE holds a calibration (reg 156)
+static unsigned char store_flipper_offset(unsigned int new_offset);
+static uint8_t boot_reg_available(uint8_t reg);
 void calibrate_flipper_angle_sensor(void);
 static void read_stored_angle_offset(void);
 
@@ -212,7 +221,9 @@ unsigned int adc_test_reg = 0;
 	int Xbee_gNewData=0;
 	uint8_t Xbee_StartBit=253;
 	uint16_t EncoderInterval[3];// Encoder time interval
-	uint16_t BuildNO=10009;  // DO NOT CHANGE - ROS2 driver checks this value
+	// F6: BuildNO (reg 40, abbcc format) now comes from the generated fw_version.h.
+	// The ROS2 driver gates RPM x2 / battery on it: bump OVF_FIXED_FIRM_VER_ or use reg 84 capabilities.
+	uint16_t BuildNO=FW_BUILD_NO;
 	uint8_t Xbee_SIDE_FAN_SPEED=0;
 	uint8_t Xbee_SIDE_FAN_NEW=0; // if there is a cmd or no
 	#define P1_Read_Register 10
@@ -223,6 +234,32 @@ unsigned int adc_test_reg = 0;
 	uint8_t Xbee_Low_Speed_mode=0;
 	uint8_t Xbee_Calibration=0;
 
+	// ---- F1/F2/F3 host-link hardening --------------------------------------
+	#define LINK_INTERBYTE_TIMEOUT_T4 40u   // 40 Timer4 ticks @3.95 kHz = ~10 ms (a frame lasts 1.2 ms)
+	#define LINK_MOTOR_BYTE_MAX       250   // driver range 0..250; 251..255 only appear through corruption
+	#define LINK_MOTOR_BYTE_NEUTRAL   125
+	#define LINK_ARM_FRAMES           3     // consecutive identical frames needed for 230/240/250
+	#define LINK_ARM_SPENT            0xFF  // armed command executed; wait for a different frame
+	static uint16_t link_last_byte_tick=0;
+	static uint8_t link_arm_cmd=0;
+	static uint8_t link_arm_val=0;
+	static uint8_t link_arm_count=0;
+	uint16_t link_uart_error_count=0;   // reg 94: OERR + FERR events (saturating)
+	uint16_t link_frame_reject_count=0; // reg 96: bad checksum / range / all-zero / timeout aborts (saturating)
+	// 20005: armed 230 only requests the reset; the main loop executes it
+	// between passes, so it can never cut a DEE write, pack or save short.
+	volatile uint8_t link_reset_pending=0;
+
+	// F3: flipper calibration result, reg 98 (low byte)
+	#define FLIPPER_CAL_NONE          0  // no calibration since boot
+	#define FLIPPER_CAL_STORED        1  // offset stored in DEE
+	#define FLIPPER_CAL_REFUSED       2  // pots invalid (angle 0xFFFF/out of range): nothing stored
+	#define FLIPPER_CAL_FLASH_ERROR   3  // DataEEWrite reported an error
+	uint8_t flipper_cal_status=FLIPPER_CAL_NONE;
+
+	// F6: bootloader fingerprint, reg 86 (CRC-16/CCITT of program memory 0x0400-0x19FE)
+	uint16_t bootloader_crc=0x8000;
+	static void compute_bootloader_crc(void);
 #endif
 
 
@@ -282,11 +319,59 @@ void ClearCurrentCtrlData(int Channel)
 
 }
 
+// 20005: boot diagnostics, regs 148/150/152 (boot_diag.h).  handle_power_bus()
+// clears RCON, so it is latched here first.  The persistent variables are not
+// touched by the C start-up code: they survive WDT/trap/software resets.
+uint16_t boot_rcon=0;
+// 20006: init progress, reg 154 (BOOT_STAGE_READY once the main loop runs).
+// Until then the reply builder answers 0x8000 for everything except the
+// identity registers, so a host can never read the pre-load zeros.
+volatile uint8_t boot_stage=0;
+uint16_t boot_abnormal_resets __attribute__((persistent));
+uint16_t boot_trap_code __attribute__((persistent));
+uint16_t boot_last_trap=0;
+
+static void boot_record_cause(void)
+{
+  boot_rcon=RCON;
+  boot_diag_record(boot_rcon,&boot_abnormal_resets,&boot_trap_code,&boot_last_trap);
+  // 20006: RCON bits are sticky. Without a bootloader nothing cleared POR, so
+  // every later cmd-230/WDT reset took the slow pulsed bus bring-up (up to
+  // ~14 s with the bus off: the computer browned out). handle_power_bus()
+  // now decides on the latched value; a real power-up still pulses.
+  RCON=0;
+  boot_stage=BOOT_STAGE_START;
+}
+
+uint16_t boot_rcon_register(void)
+{
+  return boot_diag_rcon_reg(boot_rcon);
+}
+
+// 20005: traps used to reach the default vector (silent reset). Record the
+// cause for reg 152, then reset as before.
+void __attribute__((interrupt, no_auto_psv)) _OscillatorFail(void)
+{
+  INTCON1bits.OSCFAIL=0; boot_trap_code=BOOT_TRAP_OSC; asm volatile("RESET");
+}
+void __attribute__((interrupt, no_auto_psv)) _AddressError(void)
+{
+  INTCON1bits.ADDRERR=0; boot_trap_code=BOOT_TRAP_ADDR; asm volatile("RESET");
+}
+void __attribute__((interrupt, no_auto_psv)) _StackError(void)
+{
+  INTCON1bits.STKERR=0; boot_trap_code=BOOT_TRAP_STACK; asm volatile("RESET");
+}
+void __attribute__((interrupt, no_auto_psv)) _MathError(void)
+{
+  INTCON1bits.MATHERR=0; boot_trap_code=BOOT_TRAP_MATH; asm volatile("RESET");
+}
+
 void DeviceRobotMotorInit()
 {
 //local variables
 
-
+  boot_record_cause();   // 20005: before anything clears RCON
   
   block_ms(100);
   ClrWdt();
@@ -295,6 +380,7 @@ void DeviceRobotMotorInit()
 //  turn_on_power_bus_new_method();
 
 	MC_Ini();
+  boot_stage=BOOT_STAGE_MC_INI;   // 20006
 
 	#ifndef XbeeTest
 // this will disable the Xbee Uart TX and RX setting, skip this.
@@ -302,6 +388,7 @@ void DeviceRobotMotorInit()
 	#endif
 
   handle_power_bus();
+  boot_stage=BOOT_STAGE_POWER_BUS;   // 20006
 
   //turn_on_power_bus_hybrid_method();
 
@@ -331,13 +418,21 @@ void DeviceRobotMotorInit()
 	initialize_i2c3_registers();
 
   //read flipper position from flash, and put it into a module variable
+  boot_stage=BOOT_STAGE_FAN;   // 20006
+  ClrWdt();   // 20005: every init step below starts with a fresh WDT period
   read_stored_angle_offset();
+  ClrWdt();
+
+  // 20004: parameter table from DEE bank 1 (after DataEEInit above);
+  // defaults + reg 104 status bits if absent, CRC/layout/range bad
+  // 20005: also DEE init/read errors and unstable reads -> defaults
+  fwp_load();
+  boot_stage=BOOT_STAGE_PARAMS;   // 20006
+  ClrWdt();
 
   //init variables for closed loop control
   closed_loop_control_init();
-
-  //default to open-loop mode (HIGH_SPEED)
-  REG_MOTOR_SLOW_SPEED = 0;
+  ClrWdt();
 
 }
 
@@ -449,6 +544,28 @@ void Device_MotorController_Process()
   }
 	#endif
 
+  boot_stage=BOOT_STAGE_READY;   // 20006: first main-loop pass, init finished
+
+  // 20004: apply parameter writes / save / defaults posted by the RX ISR
+  if(fwp_service())
+  {
+    closed_loop_apply_params();
+  }
+  // 20005: a RAM value outside its bounds goes back to its default
+  // (reg 104 bit 8, loop fault bit 11)
+  if(fwp_guard())
+  {
+    closed_loop_apply_params();
+  }
+  // 20005: armed 230 from the RX ISR, executed here so no DEE operation is cut
+  if(link_reset_pending)
+  {
+    PWM1Duty(0);
+    PWM2Duty(0);
+    PWM3Duty(0);
+    asm volatile("RESET");
+  }
+
   IC_UpdatePeriods();
 // 	I2C2Update();
 //	I2C3Update();
@@ -456,7 +573,10 @@ void Device_MotorController_Process()
  	//Run control loop
 	if(IFS0bits.T1IF==SET)
 	{
- 		PORTFbits.RF5=!PORTFbits.RF5;
+ 		// 20007: no more "PORTFbits.RF5=!PORTFbits.RF5" here: RF5 is SCL2, and the
+ 		// read-modify-write of PORTF also rewrote the flipper brake/coast latches
+ 		i2c2j_tick_ms();	// 20007: I2C2 job time base
+ 		ol_ramp_ms++;		// 20007: open-loop ramp time base
  		//clear the flag
  		IFS0bits.T1IF=CLEAR;
  	 	//check LMotor,RMotor and Flipper
@@ -549,7 +669,7 @@ void Device_MotorController_Process()
  	{
  		CurrentProtectionTimerExpired=True;
  	}
- 	if(USBTimeOutTimerCount>=USBTimeOutTimer)
+ 	if(USBTimeOutTimerCount>=(long)fwp_get(FWP_WATCHDOG_MS))	// 20004: was USBTimeOutTimer (333); 20005: bounded read
  	{
  	 	USBTimeOutTimerExpired=True;
  	}
@@ -592,19 +712,9 @@ void Device_MotorController_Process()
  	{
  		CurrentSurgeRecoverTimerExpired=True;
  	}
- 	if(I2C2TimerCount>=I2C2Timer)
- 	{
-
-		//i2c2 didn't finish last time -- init variables so that
-		//the value doesn't just stay the same
-		if(I2C2TimerExpired==True)
-		{
-      re_init_i2c2();
-		}
-  	I2C2TimerExpired=True;
- 		I2C2TimerCount=0;
- 		I2C2XmitReset=True;
- 	}
+ 	// 20007: I2C2 is scheduled by i2c2_jobs.c (a job every 25 ms, each wait
+ 	// bounded); the forced re-init of the module every 25 ms is gone
+ 	I2C2TimerCount=0;
  	if(I2C3TimerCount>=I2C3Timer)
  	{
 		if(I2C3TimerExpired==True)
@@ -675,6 +785,18 @@ void Device_MotorController_Process()
  		{
  			GetCurrent(i);
  		}
+ 		// 20007: the 8 ms mean behind regs 10/12 (and ILIM) is refreshed every
+ 		// 4 ms in every state (regs 10/12 are copied every 4 ms); it used to be
+ 		// refreshed only from UpdateSpeed(), which stops running when a motor
+ 		// stops, so the regs froze at the last driving value
+ 		if(++control_current_div >= 4)
+ 		{
+ 			control_current_div = 0;
+ 			for(i=0;i<3;i++)
+ 			{
+ 				GetControlCurrent(i);
+ 			}
+ 		}
  		TotalCurrent=RealTimeCurrent[LMotor]+RealTimeCurrent[RMotor]+RealTimeCurrent[Flipper];
 		//printf("\nTotal Current%ld:\n",TotalCurrent);
  	} 
@@ -696,11 +818,7 @@ void Device_MotorController_Process()
  		CurrentSurgeRecoverTimerExpired=False;
  		MotorRecovering=False;
  	}
- 	if(I2C2TimerExpired==True)
- 	{
- 		//update data on I2C3, reset the I2C data accquiring sequence
- 		I2C2Update();
- 	}
+ 	I2C2Update();	// 20007: every pass; the job engine paces itself
  	if(I2C3TimerExpired==True)
  	{
  		//update data on I2C3, reset the I2C data accquiring sequence
@@ -748,6 +866,7 @@ void Device_MotorController_Process()
  		}
  		REG_PWR_BAT_VOLTAGE.a=temp1>>ShiftBits;
  		REG_PWR_BAT_VOLTAGE.b=temp2>>ShiftBits;
+		closed_loop_note_voltage(REG_PWR_BAT_VOLTAGE.a,REG_PWR_BAT_VOLTAGE.b);	// 20004: status bit only
 
  		//update total current (out of battery)
  		temp1=0;
@@ -777,18 +896,26 @@ void Device_MotorController_Process()
  		REG_PWR_BAT_VOLTAGE.b=temp2>>ShiftBits;*/
 		REG_PWR_A_CURRENT = temp1>>ShiftBits;
 		REG_PWR_B_CURRENT = temp2>>ShiftBits;
+		closed_loop_note_bat_current((unsigned int)(temp1>>ShiftBits),(unsigned int)(temp2>>ShiftBits));	// 20007: peaks
 
  		BATVolCheckingTimerExpired=False;
  		#ifdef BATProtectionON
 		//.01*.001mV/A * 11000 ohms = .11 V/A = 34.13 ADC counts/A
 		//set at 10A per side
-		if( ((temp1 >> ShiftBits) >= 512) || ( (temp2 >> ShiftBits) >=512))
+		// 20004: threshold is FWP_BAT_OC_TRIP (default 512, may only be lowered);
+		// reset level 2/3 of it (341 for 512, as before)
+		if( ((temp1 >> ShiftBits) >= (long)fwp_get(FWP_BAT_OC_TRIP)) || ( (temp2 >> ShiftBits) >= (long)fwp_get(FWP_BAT_OC_TRIP)))
 		{
 			//Cell_Ctrl(Cell_A,Cell_OFF);
  			//Cell_Ctrl(Cell_B,Cell_OFF);
 			overcurrent_counter++;
 			if(overcurrent_counter > 10)
 			{
+				// 20007: count each trip and keep its context (regs 223..237)
+				if(OverCurrent==False)
+				{
+					closed_loop_note_bat_oc((unsigned int)(temp1>>ShiftBits),(unsigned int)(temp2>>ShiftBits),fwp_get(FWP_BAT_OC_TRIP));
+				}
 				PWM1Duty(0);
 				PWM2Duty(0);
 				PWM3Duty(0);
@@ -803,7 +930,7 @@ void Device_MotorController_Process()
 
 		}
 		//
-		else if( ((temp1 >> ShiftBits) <= 341) || ( (temp2 >> ShiftBits) <= 341))
+		else if( ((temp1 >> ShiftBits) <= (long)fwp_get(FWP_BAT_OC_TRIP)*2/3) || ( (temp2 >> ShiftBits) <= (long)fwp_get(FWP_BAT_OC_TRIP)*2/3))
 		{
 			overcurrent_counter = 0;
 		}
@@ -1405,10 +1532,11 @@ void ServoInput()
  	//printf("%u,%u,%u\n",Event[LMotor],Event[RMotor],Event[Flipper]);	
 }
 
-int speed_control_loop(unsigned char i, int desired_speed)
+// 20007: moves the ramp output by at most "step" duty toward the target
+// (was 1 per call, with calls every 6 / 16 main-loop passes)
+int speed_control_loop(unsigned char i, int desired_speed, int step)
 {
 	static int motor_speed[3] = {0,0,0};
-	static unsigned int dwell_counter[3] = {0,0,0};
 //	static int motor_rpm[3] = {0,0,0};
 
 //	return desired_speed;
@@ -1463,64 +1591,18 @@ int speed_control_loop(unsigned char i, int desired_speed)
 		if(desired_speed == 0)
 		{
 			motor_speed[i] = 0;
-			dwell_counter[i] = 0;
 			return 0;
 		}
-
-		// Ramp ±2 per call (~3 second ramp from 0 to full speed)
-		#define RAMP_STEP 2
-		// Dwell at zero for DWELL_LOOPS iterations before reversing direction
-		// This lets the motor physically stop, preventing back-EMF overcurrent
-		#define DWELL_LOOPS 50  // 50 * ~5ms = ~250ms pause at zero
-
-		// Direction reversal detection: desired and current have opposite signs
-		int reversing = (motor_speed[i] > 0 && desired_speed < 0) ||
-		                (motor_speed[i] < 0 && desired_speed > 0);
-
-		if (reversing)
-		{
-			// First, ramp down to zero
-			if (motor_speed[i] > 0)
-			{
-				motor_speed[i] -= RAMP_STEP;
-				if (motor_speed[i] <= 0) motor_speed[i] = 0;
-			}
-			else
-			{
-				motor_speed[i] += RAMP_STEP;
-				if (motor_speed[i] >= 0) motor_speed[i] = 0;
-			}
-
-			// If we've reached zero, dwell before allowing reversal
-			if (motor_speed[i] == 0)
-			{
-				dwell_counter[i]++;
-				if (dwell_counter[i] < DWELL_LOOPS)
-					return 0;  // hold at zero, motor is still spinning down
-				// Dwell complete — fall through to normal ramp on next call
-				dwell_counter[i] = 0;
-			}
-			else
-			{
-				dwell_counter[i] = 0;
-				// Still ramping down to zero
-			}
-		}
-		else
-		{
-			dwell_counter[i] = 0;
-		}
-
-		// Normal ramp toward desired speed (same direction)
+	
 		if(motor_speed[i] < desired_speed)
 		{
-			motor_speed[i] += RAMP_STEP;
+			motor_speed[i]+=step;
 			if(motor_speed[i] >= desired_speed)
 				motor_speed[i] = desired_speed;
 		}
 		else if (motor_speed[i] > desired_speed)
 		{
-			motor_speed[i] -= RAMP_STEP;
+			motor_speed[i]-=step;
 			if(motor_speed[i] <= desired_speed)
 				motor_speed[i] = desired_speed;
 		}
@@ -1540,12 +1622,44 @@ int speed_control_loop(unsigned char i, int desired_speed)
 
 }
 
+// 20007: open-loop ramp rates.  Drive: parameter OL_RAMP (duty/s, default
+// 660 = the measured rate of the old 1-duty-per-6-passes ramp).  Flipper:
+// the old ramp was 1 per 16 passes, i.e. 6/16 of the drive rate.
+#define OL_FLIPPER_RAMP_DUTY_PER_S 248u
+#define OL_RAMP_MAX_DT_MS 50u	// a stalled loop does not turn into one big step
+
+// duty steps due since the last call for a rate in duty/s; *acc keeps the
+// remainder in duty/1000 so the average rate is exact.  16-bit adds only
+// (acc < 1000 + rate <= 3000); dt_ms is at most OL_RAMP_MAX_DT_MS.
+static int ol_ramp_steps(uint16_t dt_ms, uint16_t rate, uint16_t *acc)
+{
+	int n = 0;
+	uint16_t a = *acc;
+	while(dt_ms--)
+	{
+		a += rate;
+		while(a >= 1000u)
+		{
+			a -= 1000u;
+			n++;
+		}
+	}
+	*acc = a;
+	return n;
+}
+
 void USBInput()
 {
   	int i;
 	static int USB_New_Data_Received;
 	static unsigned int control_loop_counter = 0;
 	static unsigned int flipper_control_loop_counter = 0;
+	static uint16_t ol_last_ms = 0;		// 20007
+	static uint16_t ol_acc_drive = 0;
+	static uint16_t ol_acc_flip = 0;
+	uint16_t ol_dt;
+	int ol_step_drive = 0;
+	int ol_step_flip = 0;
 
   typedef enum {
     HIGH_SPEED = 0,
@@ -1555,15 +1669,7 @@ void USBInput()
   } motor_speed_state;
 
   static motor_speed_state state = HIGH_SPEED;
-  static int16_t sync_correction = 0;  // tracks sync adjustment for debug logging
-  static int16_t sync_tick_error = 0;  // RPM error for debug
-  static int16_t sync_delta_ticks_l = 0;  // CurrentRPM left for logging
-  static int16_t sync_delta_ticks_r = 0;  // CurrentRPM right for logging
-  static long sync_integral = 0;       // integral accumulator for PI mode
-
-  // Firmware version ID: change this number each time you flash new code
-  // Sent via dedicated REG_FW_VERSION register (always on robot_status)
-  #define FW_VERSION_ID  211  // SYNC_MAX_CORR 25, ramp 2.9
+    
 
 //Motors must decelerate upon switching speeds (if they're not already stopped.
 //Failure to do so could cause large current spikes which will trigger the 
@@ -1572,113 +1678,35 @@ void USBInput()
   {
     case HIGH_SPEED:
 
-    	control_loop_counter++;
-    	flipper_control_loop_counter++;
-
-    	if(control_loop_counter > 5)
+    	// 20007: time based (1 kHz tick) instead of every 6th / 16th main-loop
+    	// pass; called every pass so a zero command or OverCurrent still
+    	// clears the output at once
+    	ol_dt = (uint16_t)(ol_ramp_ms - ol_last_ms);
+    	ol_last_ms = ol_ramp_ms;
+    	if(ol_dt > OL_RAMP_MAX_DT_MS) ol_dt = OL_RAMP_MAX_DT_MS;
+    	if(ol_dt)
     	{
-    		control_loop_counter = 0;
+    		ol_step_drive = ol_ramp_steps(ol_dt, fwp_get(FWP_OL_RAMP), &ol_acc_drive);
+    		ol_step_flip = ol_ramp_steps(ol_dt, OL_FLIPPER_RAMP_DUTY_PER_S, &ol_acc_flip);
+    	}
 			#ifndef XbeeTest
-				//printf("wrong loop");
-    	 		Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,REG_MOTOR_VELOCITY.left);
-    	 		Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,REG_MOTOR_VELOCITY.right);
+    	 		Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,REG_MOTOR_VELOCITY.left,ol_step_drive);
+    	 		Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,REG_MOTOR_VELOCITY.right,ol_step_drive);
+    			Robot_Motor_TargetSpeedUSB[2]=speed_control_loop(2,REG_MOTOR_VELOCITY.flipper,ol_step_flip);
 			#endif
 			#ifdef XbeeTest
-				//printf("XL%d,XR,%d",Xbee_MOTOR_VELOCITY[0],Robot_Motor_TargetSpeedUSB[1]);
-				Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,Xbee_MOTOR_VELOCITY[0]);
-				Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,Xbee_MOTOR_VELOCITY[1]);
-				//printf("L%d,R%d\n",Robot_Motor_TargetSpeedUSB[0],Robot_Motor_TargetSpeedUSB[1]);
-
-				// --- RPM-based motor sync ---
-				// Below SYNC_VEL_THRESHOLD: PI controller (integral tracks persistent bias)
-				// Above SYNC_VEL_THRESHOLD: P-only (avoids integral windup from RPM noise)
-				// Positive rpm_error = left is faster → slow left, speed right.
-				#define SYNC_VEL_THRESHOLD  500  // ~1.25 m/s in Xbee velocity units
-				#define SYNC_KP_HIGH_DEN    4    // P gain for high speed: 1/4
-				#define SYNC_KP_LOW_DEN     16   // P gain for low speed: 1/16 (less noise jitter)
-				#define SYNC_KI_DEN         512L // I gain: 1/512 (slow integral, filters noise)
-				#define SYNC_MAX_CORR       15   // hard cap on correction magnitude
-				#define SYNC_INTEGRAL_MAX   (SYNC_MAX_CORR * SYNC_KI_DEN)  // anti-windup = ±7680
-
-				{
-					sync_correction = 0;
-					sync_tick_error = 0;
-
-					// Only sync when both motors commanded same direction and moving
-					if (Xbee_MOTOR_VELOCITY[0] != 0 && Xbee_MOTOR_VELOCITY[1] != 0
-					    && ((Xbee_MOTOR_VELOCITY[0] > 0) == (Xbee_MOTOR_VELOCITY[1] > 0)))
-					{
-						int16_t rpm_error = CurrentRPM[LMotor] - CurrentRPM[RMotor];
-						sync_tick_error = rpm_error;
-
-						if (abs(Xbee_MOTOR_VELOCITY[0]) < SYNC_VEL_THRESHOLD)
-						{
-							// --- PI mode for low speed ---
-							// P term: small gain to reduce noise-driven jitter
-							int16_t p_term = rpm_error / SYNC_KP_LOW_DEN;
-
-							// I term: accumulate error, noise averages out over time
-							sync_integral += (long)rpm_error;
-							if (sync_integral > SYNC_INTEGRAL_MAX)  sync_integral = SYNC_INTEGRAL_MAX;
-							if (sync_integral < -SYNC_INTEGRAL_MAX) sync_integral = -SYNC_INTEGRAL_MAX;
-							int16_t i_term = (int16_t)(sync_integral / SYNC_KI_DEN);
-
-							sync_correction = p_term + i_term;
-						}
-						else
-						{
-							// --- P-only for high speed ---
-							sync_integral = 0;  // reset integral when switching modes
-							sync_correction = rpm_error / SYNC_KP_HIGH_DEN;
-						}
-
-						// Hard clamp
-						if (sync_correction > SYNC_MAX_CORR)  sync_correction = SYNC_MAX_CORR;
-						if (sync_correction < -SYNC_MAX_CORR) sync_correction = -SYNC_MAX_CORR;
-					}
-					else
-					{
-						// Motors stopped or turning — reset everything
-						sync_integral = 0;
-					}
-
-					if (sync_correction != 0)
-					{
-						Robot_Motor_TargetSpeedUSB[0] -= sync_correction;
-						Robot_Motor_TargetSpeedUSB[1] += sync_correction;
-					}
-
-					// Store RPM values in debug registers for logging
-					sync_delta_ticks_l = CurrentRPM[LMotor];
-					sync_delta_ticks_r = CurrentRPM[RMotor];
-				}
+				Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,Xbee_MOTOR_VELOCITY[0],ol_step_drive);
+				Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,Xbee_MOTOR_VELOCITY[1],ol_step_drive);
+				Robot_Motor_TargetSpeedUSB[2]=flipper_apply_min_effort(speed_control_loop(2,Xbee_MOTOR_VELOCITY[2],ol_step_flip));
 			#endif
-    	}
-    
-    	if(flipper_control_loop_counter > 15)
-    	{
-    		flipper_control_loop_counter  = 0;
-			#ifndef XbeeTest
-    			Robot_Motor_TargetSpeedUSB[2]=speed_control_loop(2,REG_MOTOR_VELOCITY.flipper);
-			#endif
-			#ifdef XbeeTest
-				Robot_Motor_TargetSpeedUSB[2]=speed_control_loop(2,Xbee_MOTOR_VELOCITY[2]);
-				//printf();
-			#endif
-    	}
-	REG_FW_VERSION        = FW_VERSION_ID;     // firmware version (always visible)
-
-	// Closed-loop transitions disabled — stay in open-loop permanently
-	// Serial corruption can set Xbee_Low_Speed_mode=1 via weak checksum,
-	// causing brief unwanted closed-loop bursts
-	// #ifdef XbeeTest
-	//   if(REG_MOTOR_SLOW_SPEED == 1 )
-	//     state = DECEL_AFTER_HIGH_SPEED;
-	// #endif
-	// #ifdef XbeeTest
-	//   if( Xbee_Low_Speed_mode==1)
-	//     state = DECEL_AFTER_HIGH_SPEED;
-	// #endif
+	#ifdef XbeeTest
+      if(REG_MOTOR_SLOW_SPEED == 1 )
+        state = DECEL_AFTER_HIGH_SPEED;
+	#endif
+	#ifdef XbeeTest
+      if( Xbee_Low_Speed_mode==1)
+        state = DECEL_AFTER_HIGH_SPEED;
+	#endif
 
     break;
   
@@ -1691,9 +1719,9 @@ void USBInput()
     		control_loop_counter = 0;
 
         //set speed to 1 (speed of 0 immediately stops motors)
-    	 	Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,1);
-    	 	Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,1);
-    		Robot_Motor_TargetSpeedUSB[2]=speed_control_loop(2,1);
+    	 	Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,1,1);
+    	 	Robot_Motor_TargetSpeedUSB[1]=speed_control_loop(1,1,1);
+    		Robot_Motor_TargetSpeedUSB[2]=speed_control_loop(2,1,1);
     	}
 
       //motors are stopped if speed falls below 1%
@@ -1712,7 +1740,7 @@ void USBInput()
 		//printf("low speed loop!");
   	 	Robot_Motor_TargetSpeedUSB[0]=return_closed_loop_control_effort(0);
   	 	Robot_Motor_TargetSpeedUSB[1]=return_closed_loop_control_effort(1);
-      	Robot_Motor_TargetSpeedUSB[2]=return_closed_loop_control_effort(2);
+      	Robot_Motor_TargetSpeedUSB[2]=flipper_apply_min_effort(return_closed_loop_control_effort(2));
   		//printf("AA:%d,%d,%d",Robot_Motor_TargetSpeedUSB[0],Robot_Motor_TargetSpeedUSB[1],Robot_Motor_TargetSpeedUSB[2]);
       control_loop_counter = 0;
       flipper_control_loop_counter = 0;
@@ -1744,6 +1772,33 @@ void USBInput()
 
   }
 
+  // 20004: drive mode for the controller and reg 110
+  closed_loop_set_mode((uint8_t)state);
+  // 20004: in closed loop the effort changes every 10 ms, not only when a
+  // frame arrives: latch each new controller output (same rules as below,
+  // but without touching the comms watchdog)
+  if((state==LOW_SPEED || state==DECEL_AFTER_LOW_SPEED) && closed_loop_take_fresh())
+  {
+		for(i=0;i<3;i++)
+		{
+			if(Robot_Motor_TargetSpeedUSB[i]==0)
+			{
+				Event[i]=Stop;
+ 				TargetParameter[i]=Robot_Motor_TargetSpeedUSB[i];
+			}
+			else if(Robot_Motor_TargetSpeedUSB[i]>-1024 && Robot_Motor_TargetSpeedUSB[i]<0)
+			{
+				Event[i]=Back;
+				TargetParameter[i]=Robot_Motor_TargetSpeedUSB[i];
+			}
+			else if(Robot_Motor_TargetSpeedUSB[i]>0 && Robot_Motor_TargetSpeedUSB[i]<1024)
+			{
+				Event[i]=Go;
+				TargetParameter[i]=Robot_Motor_TargetSpeedUSB[i];
+			}
+		}
+  }
+
     //gNewData=!gNewData;
 
 	//long time no data, clear everything
@@ -1761,6 +1816,7 @@ void USBInput()
 			Xbee_MOTOR_VELOCITY[1]=0;
 			Xbee_MOTOR_VELOCITY[2]=0;
 		#endif
+		closed_loop_comms_lost();	// 20004: stop now, bypass the setpoint decel ramp
  		for(i=0;i<3;i++)
  		{
  			Robot_Motor_TargetSpeedUSB[i]=0;
@@ -1815,6 +1871,7 @@ void USBInput()
  	if(USB_New_Data_Received!=Xbee_gNewData)
  	{
  		USB_New_Data_Received=Xbee_gNewData;
+		closed_loop_comms_ok();	// 20004
  		USBTimeOutTimerCount=0;
  		USBTimeOutTimerEnabled=True;
  		USBTimeOutTimerExpired=False;
@@ -1966,28 +2023,31 @@ void Cell_Ctrl(int Channel, int state)
 
 void set_firmware_build_time(void)
 {
-	// Firmware version tag + build timestamp (24 bytes total)
-	// Change fw_tag each time you modify and reflash the firmware
-	// e.g. "TS1 " = Tick Sync v1, "TS2 " = Tick Sync v2, etc.
-	const char fw_tag[] = "TS1 ";
-	const unsigned char build_date[12] = __DATE__;
+
+	const unsigned char build_date[12] = __DATE__; 
 	const unsigned char build_time[12] = __TIME__;
 	unsigned int i;
 
-	// Bytes 0-3: version tag
-	for(i=0; i<4; i++)
-		REG_MOTOR_FIRMWARE_BUILD.data[i] = fw_tag[i];
+	for(i=0;i<12;i++)
+	{
+		if((build_date[i] == 0))
+		{
+			REG_MOTOR_FIRMWARE_BUILD.data[i] = ' ';
+		}
+		else
+		{
+			REG_MOTOR_FIRMWARE_BUILD.data[i] = build_date[i];
+		}
+		if(build_time[i] == 0)
+		{
+			REG_MOTOR_FIRMWARE_BUILD.data[i+12] = ' ';
+		}
+		else
+		{
+			REG_MOTOR_FIRMWARE_BUILD.data[i+12] = build_time[i];
+		}
+	}
 
-	// Bytes 4-14: build date (e.g. "Mar  5 2026")
-	for(i=0; i<11; i++)
-		REG_MOTOR_FIRMWARE_BUILD.data[i+4] = (build_date[i] == 0) ? ' ' : build_date[i];
-
-	// Byte 15: separator
-	REG_MOTOR_FIRMWARE_BUILD.data[15] = ' ';
-
-	// Bytes 16-23: build time (e.g. "11:26:20")
-	for(i=0; i<8; i++)
-		REG_MOTOR_FIRMWARE_BUILD.data[i+16] = (build_time[i] == 0) ? ' ' : build_time[i];
 }
 
 
@@ -2093,8 +2153,54 @@ void MC_Ini(void)//initialzation for the whole program
  	#endif
 
 	set_firmware_build_time();
+	#ifdef XbeeTest
+	compute_bootloader_crc();   // F6: reg 86
+	#endif
 
 }
+
+#ifdef XbeeTest
+// F6: fingerprint of the bootypic bootloader. bootypic (RoverRobotics fork,
+// commit cd7ba53) links its code at 0x0400-0x19FF and exposes no version word
+// at a fixed address, so we report CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF)
+// over the 3 bytes of every instruction word in PC 0x0400..0x19FE (low byte
+// first). Read-only table reads at init (~2.8k words, a few tens of ms); the
+// value is mapped away from 0x8000, which means "not available".
+static void compute_bootloader_crc(void)
+{
+	unsigned int addr;
+	unsigned int lo;
+	unsigned int hi;
+	unsigned char bytes[3];
+	unsigned char j;
+	unsigned char bit;
+	int saved_tblpag = TBLPAG;
+	uint16_t crc = 0xFFFF;
+
+	TBLPAG = 0;
+	for(addr=0x0400; addr<0x1A00; addr+=2)
+	{
+		lo = (unsigned int)ReadPMLow((int)addr);
+		hi = (unsigned int)ReadPMHigh((int)addr);
+		bytes[0] = lo & 0xFF;
+		bytes[1] = lo >> 8;
+		bytes[2] = hi & 0xFF;
+		for(j=0;j<3;j++)
+		{
+			crc ^= ((uint16_t)bytes[j]) << 8;
+			for(bit=0;bit<8;bit++)
+			{
+				if(crc & 0x8000) crc = (crc << 1) ^ 0x1021;
+				else crc <<= 1;
+			}
+		}
+		if((addr & 0x00FF) == 0) ClrWdt();
+	}
+	TBLPAG = saved_tblpag;
+	if(crc == 0x8000) crc = 0x8001;
+	bootloader_crc = crc;
+}
+#endif
 
 void InterruptIni()
 {
@@ -2130,6 +2236,10 @@ void I2C3ResigsterWrite(int8_t ICAddW, int8_t RegAdd, int8_t Data)
 
 }
 
+// 20006: boot fan burst, in 2 x block_ms(250) steps (was 10)
+// 20007: 3 steps, ~2.4 s (each step is 2 x block_ms(250) = ~0.81 s real)
+#define FAN_BOOT_BURST_STEPS 3
+
 void FANCtrlIni()
 {
 
@@ -2162,7 +2272,9 @@ void FANCtrlIni()
 	REG_MOTOR_SIDE_FAN_SPEED = 48;
 
 	writeI2C2Reg(FAN_CONTROLLER_ADDRESS,0x0B,240);
-  for(i=0;i<10;i++)
+  // 20006: full-speed fan burst 2 x 0.5 s (was 10 x, ~8 s real: block_ms runs
+  // ~1.6x slow at -O0). Nothing else waits on it; the bus is already up.
+  for(i=0;i<FAN_BOOT_BURST_STEPS;i++)
   {
   	ClrWdt();
     block_ms(250);
@@ -2519,7 +2631,7 @@ void IniTimer5()
 {
 	T5CON=0x0010;//stops timer3,1:8 prescale,16 bit timer,internal clock (Fosc/2)
 	TMR5=0;//clear timer1 register
- 	PR5=Period67Hz;// timer 5 -> 15ms (note: 319999 truncates to 57855 in 16-bit)
+ 	PR5=Period67Hz;// timer 5 -> 15ms
  	IFS1bits.T5IF=CLEAR; //clear interrupt flag
  	IEC1bits.T5IE=CLEAR;//disenable the interrupt
 	T5CONbits.TON=CLEAR;//stop clock
@@ -2835,7 +2947,7 @@ void  Motor_T5Interrupt(void)
  		M2_BRAKE=Clear_ActiveLO;
  		//coast flipper
  		M3_COAST=Set_ActiveLO;
- 		PWM1Duty(0);
+ 		PWM3Duty(0); // F5: was PWM1Duty(0), left the flipper PWM running
  		M3_BRAKE=Clear_ActiveLO;
 
  	}
@@ -2891,7 +3003,9 @@ void  Motor_ADC1Interrupt(void)
  	#ifdef XbeeTest
 	EncoderInterval[0]=IC_period(kIC01); //left motor encoder time interval
 	EncoderInterval[1]=IC_period(kIC02); //right motor encoder time interval
-	EncoderInterval[3]=IC_period(kIC03); //Encoder motor encoder time interval
+	// F5: was "EncoderInterval[3]=IC_period(kIC03);" -- index 3 is past the end of the
+	// 3-element array and clobbered Xbee_SIDE_FAN_SPEED/Xbee_SIDE_FAN_NEW at ADC rate.
+	// The flipper has no tacho, so EncoderInterval[2] (reg 32) stays 0 as before.
  	//if(Xbee_Incoming_Cmd[0]== P1_Read_Register && U1STAbits.UTXBF==0 && XbeeTest_UART_BufferPointer==0 && (Xbee_MOTOR_VELOCITY[0]||Xbee_MOTOR_VELOCITY[1]||Xbee_MOTOR_VELOCITY[2])!=0)//if transmit reg is empty and last packet is sent
  	if(Xbee_Incoming_Cmd[0]== P1_Read_Register && U1STAbits.UTXBF==0 && XbeeTest_UART_BufferPointer==0)//if transmit reg is empty and last packet is sent
  	{
@@ -2919,6 +3033,8 @@ void  Motor_ADC1Interrupt(void)
  		//XbeeTest_UART_Buffer[2]=XbeeTest_Temp_u16;
 		//XbeeTest_UART_Buffer[1]=REG_MOTOR_ENCODER_COUNT.left;//load the buffer
  		//XbeeTest_UART_Buffer[2]=REG_MOTOR_ENCODER_COUNT.right;
+ 		// F6: no "%60" any more (it made 60..119 alias 0..59, e.g. 64 -> right RPM,
+ 		// 88 -> EncoderInterval[0]); unknown registers answer 0x8000 (default case).
  		switch (XbeeTest_UART_DataNO)
  		{ 
  		 	case 0:		//0-REG_PWR_TOTAL_CURRENT HI
@@ -3063,15 +3179,80 @@ void  Motor_ADC1Interrupt(void)
  				XbeeTest_UART_Buffer[1]=Xbee_SIDE_FAN_SPEED>>8;
 				XbeeTest_UART_Buffer[2]=Xbee_SIDE_FAN_SPEED;
  				break;
- 			case 50:	//50-Xbee_Low_Speed_mode
+ 			case 50:	//46-REG_MOTOR_FLIPPER_ANGLE
  				XbeeTest_UART_Buffer[1]=Xbee_Low_Speed_mode>>8;
 				XbeeTest_UART_Buffer[2]=Xbee_Low_Speed_mode;
  				break;
-			case 88:	//88-REG_FW_VERSION
-				XbeeTest_UART_Buffer[1]=REG_FW_VERSION>>8;
-				XbeeTest_UART_Buffer[2]=REG_FW_VERSION;
+			// ---- F6 identity / diagnostics registers (see 07_firmware_build_and_p0.md) ----
+			// 52..70 stay unimplemented (0x8000): the driver names them BATTERY_* (upstream master).
+			case 72:	// FW semver major (hi) / minor (lo)
+				XbeeTest_UART_Buffer[1]=FW_SEMVER_MAJOR;
+				XbeeTest_UART_Buffer[2]=FW_SEMVER_MINOR;
+				break;
+			case 74:	// FW semver patch
+				XbeeTest_UART_Buffer[1]=0;
+				XbeeTest_UART_Buffer[2]=FW_SEMVER_PATCH;
+				break;
+			case 76:	// source hash, first 4 hex digits
+				XbeeTest_UART_Buffer[1]=(uint8_t)(FW_GIT_HASH_HI>>8);
+				XbeeTest_UART_Buffer[2]=(uint8_t)FW_GIT_HASH_HI;
+				break;
+			case 78:	// source hash, last 4 hex digits
+				XbeeTest_UART_Buffer[1]=(uint8_t)(FW_GIT_HASH_LO>>8);
+				XbeeTest_UART_Buffer[2]=(uint8_t)FW_GIT_HASH_LO;
+				break;
+			case 80:	// build date: year
+				XbeeTest_UART_Buffer[1]=(uint8_t)(FW_BUILD_YEAR>>8);
+				XbeeTest_UART_Buffer[2]=(uint8_t)FW_BUILD_YEAR;
+				break;
+			case 82:	// build date: month*100+day
+				XbeeTest_UART_Buffer[1]=(uint8_t)(FW_BUILD_MMDD>>8);
+				XbeeTest_UART_Buffer[2]=(uint8_t)FW_BUILD_MMDD;
+				break;
+			case 84:	// capability bitfield (bit 15 never set)
+				XbeeTest_UART_Buffer[1]=(uint8_t)(fw_capabilities()>>8);	// 20004: run time
+				XbeeTest_UART_Buffer[2]=(uint8_t)fw_capabilities();
+				break;
+			case 86:	// bootloader fingerprint (CRC-16), 0x8000 = not computed
+				XbeeTest_UART_Buffer[1]=bootloader_crc>>8;
+				XbeeTest_UART_Buffer[2]=bootloader_crc;
+				break;
+			case 88:	// alias of BuildNO (2.0.0 used 88 for REG_FW_VERSION=211)
+				XbeeTest_UART_Buffer[1]=BuildNO>>8;
+				XbeeTest_UART_Buffer[2]=BuildNO;
+				break;
+			case 90:	// host-link protocol version
+				XbeeTest_UART_Buffer[1]=0;
+				XbeeTest_UART_Buffer[2]=FW_PROTOCOL_VERSION;
+				break;
+			case 92:	// build flags (dirty / content hash / uncontrolled)
+				XbeeTest_UART_Buffer[1]=(uint8_t)(FW_BUILD_FLAGS>>8);
+				XbeeTest_UART_Buffer[2]=(uint8_t)FW_BUILD_FLAGS;
+				break;
+			case 94:	// UART error events (OERR + FERR), saturating
+				XbeeTest_UART_Buffer[1]=link_uart_error_count>>8;
+				XbeeTest_UART_Buffer[2]=link_uart_error_count;
+				break;
+			case 96:	// rejected / aborted frames, saturating
+				XbeeTest_UART_Buffer[1]=link_frame_reject_count>>8;
+				XbeeTest_UART_Buffer[2]=link_frame_reject_count;
+				break;
+			case 98:	// flipper calibration status (lo), 0 in hi
+				XbeeTest_UART_Buffer[1]=0;
+				XbeeTest_UART_Buffer[2]=flipper_cal_status;
+				break;
+			default:	// 20004: regs 100.. (caps2, loop telemetry, parameters); anything else 0x8000 (F6)
+				XbeeTest_Temp_u16=closed_loop_register(XbeeTest_UART_DataNO);
+				XbeeTest_UART_Buffer[1]=(uint8_t)(XbeeTest_Temp_u16>>8);
+				XbeeTest_UART_Buffer[2]=(uint8_t)XbeeTest_Temp_u16;
 				break;
  		}
+		// 20006: until init has finished only the identity registers answer
+		if(!boot_reg_available(XbeeTest_UART_DataNO))
+		{
+			XbeeTest_UART_Buffer[1]=0x80;
+			XbeeTest_UART_Buffer[2]=0x00;
+		}
 		//add checksum of the package
 		XbeeTest_UART_Buffer[3]=255-(XbeeTest_UART_Buffer[0]+XbeeTest_UART_Buffer[1]+XbeeTest_UART_Buffer[2])%255;
 		// clear incoming command
@@ -3113,89 +3294,237 @@ void  Motor_U1TXInterrupt(void)
  	#endif
 }
 
+#ifdef XbeeTest
+static void link_count_reject(void)
+{
+	if(link_frame_reject_count<0xFFFF) link_frame_reject_count++;
+}
+
+static void link_count_uart_error(void)
+{
+	if(link_uart_error_count<0xFFFF) link_uart_error_count++;
+}
+
+static void link_reset_parser(void)
+{
+	XbeeTest_BufferArrayPointer=0;
+	XbeeTest_State=XbeeTest_StateIdle;
+}
+
+// F2: frame acceptance. Checksum rule unchanged for host compatibility
+// ((L+R+F+cmd+val+cs) % 255 == 0), plus:
+//  - L, R, F must be 0..250 (blocks 0x00<->0xFF flips: 0 = full reverse, 255 = +1040)
+//  - the all-zero frame FD 00 00 00 00 00 00 (full reverse x3) is refused
+static int link_frame_is_valid(void)
+{
+	int i;
+	int SumBytes=0;
+	int all_zero=1;
+	for (i=0;i<XbeeTest_BufferLength;i++)
+	{
+		SumBytes+=XbeeTest_Buffer[i];
+		if(XbeeTest_Buffer[i]!=0) all_zero=0;
+	}
+	if(SumBytes%255!=0) return 0;
+	if(all_zero) return 0;
+	for (i=0;i<3;i++)
+	{
+		if(XbeeTest_Buffer[i]>LINK_MOTOR_BYTE_MAX) return 0;
+	}
+	return 1;
+}
+
+// F3: 230 (reset), 240 (low-speed mode) and 250 (flipper calibration) only act
+// after LINK_ARM_FRAMES consecutive valid frames with the same cmd and val while
+// all three motor bytes are neutral (125). Any other frame disarms. After the
+// command fires, the same cmd/val must be interrupted by a different frame
+// before it can fire again (no repeated flash writes / resets).
+static void link_handle_command(uint8_t cmd, uint8_t val, int motors_neutral)
+{
+	int armable = (cmd==P1_Low_Speed_Set) || (cmd==P1_Restart) ||
+	              (cmd==P1_Calibration_Flipper && val==P1_Calibration_Flipper) ||
+	              (cmd==FWP_CMD_SAVE && val==FWP_SAVE_KEY) ||          // 20004
+	              (cmd==FWP_CMD_DEFAULTS && val==FWP_DEFAULTS_KEY);    // 20004
+
+	// 20004: 241/242/243 parameter write sequence (any other frame cancels it)
+	fwp_link_frame(cmd,val,motors_neutral);
+
+	if(!armable || !motors_neutral)
+	{
+		link_arm_count=0;
+		link_arm_cmd=0;
+	}
+	else if(cmd==link_arm_cmd && val==link_arm_val)
+	{
+		if(link_arm_count<LINK_ARM_FRAMES) link_arm_count++;
+	}
+	else
+	{
+		link_arm_cmd=cmd;
+		link_arm_val=val;
+		link_arm_count=1;
+	}
+
+	if(cmd==P1_Fan_Command) //new fan command coming in (unchanged, harmless)
+	{
+		Xbee_SIDE_FAN_SPEED=val;
+		Xbee_SIDE_FAN_NEW=1;
+		Xbee_FanSpeedTimerEnabled=True;
+		Xbee_FanSpeedTimerCount=0;
+	}
+
+	if(armable && link_arm_count==LINK_ARM_FRAMES)
+	{
+		link_arm_count=LINK_ARM_SPENT;
+		switch(cmd)
+		{
+			case P1_Low_Speed_Set:
+				Xbee_Low_Speed_mode=val;
+				break;
+			case P1_Calibration_Flipper:
+				Xbee_Calibration=1;       // executed by the main loop
+				break;
+			case P1_Restart:
+				link_reset_pending=1;     // 20005: executed by the main loop
+				break;
+			case FWP_CMD_SAVE:
+				fwp_request_save();       // executed by the main loop
+				break;
+			case FWP_CMD_DEFAULTS:
+				fwp_request_defaults();   // executed by the main loop
+				break;
+		}
+	}
+}
+
+// One received byte through the 7-byte frame state machine.
+static void link_rx_byte(uint8_t b)
+{
+	int i;
+	int k;
+	int neutral;
+	if(XbeeTest_State==XbeeTest_StateIdle)
+	{
+		if(b==Xbee_StartBit)
+		{
+			XbeeTest_BufferArrayPointer=0;
+			XbeeTest_State=XbeeTest_StateProcessing;
+		}
+		return;
+	}
+
+	XbeeTest_Buffer[XbeeTest_BufferArrayPointer]=b;
+	XbeeTest_BufferArrayPointer++;
+	if(XbeeTest_BufferArrayPointer<XbeeTest_BufferLength) return;
+
+	if(link_frame_is_valid())
+	{
+		//input data range 0~250, 125 is stop, 0 is backwards full speed, 250 is forward full speed
+		Xbee_MOTOR_VELOCITY[0]=(XbeeTest_Buffer[0]*8-1000);
+		Xbee_MOTOR_VELOCITY[1]=(XbeeTest_Buffer[1]*8-1000);
+		Xbee_MOTOR_VELOCITY[2]=(XbeeTest_Buffer[2]*8-1000);
+		Xbee_Incoming_Cmd[0]=XbeeTest_Buffer[3];
+		Xbee_Incoming_Cmd[1]=XbeeTest_Buffer[4];
+		neutral = (XbeeTest_Buffer[0]==LINK_MOTOR_BYTE_NEUTRAL) &&
+		          (XbeeTest_Buffer[1]==LINK_MOTOR_BYTE_NEUTRAL) &&
+		          (XbeeTest_Buffer[2]==LINK_MOTOR_BYTE_NEUTRAL);
+		link_handle_command(XbeeTest_Buffer[3],XbeeTest_Buffer[4],neutral);
+		// counter instead of a toggle: two frames between main-loop checks no
+		// longer cancel out (kept non-negative, compared with != only)
+		Xbee_gNewData=(Xbee_gNewData+1)&0x7FFF;
+		link_reset_parser();
+		return;
+	}
+
+	// F1/F2 resync: the frame was bad. If a start byte sits inside the six data
+	// bytes we probably locked onto the wrong 0xFD: restart the frame right
+	// after the first such byte instead of waiting for the next 0xFD.
+	link_count_reject();
+	link_arm_count=0;
+	link_arm_cmd=0;
+	fwp_link_abort();   // 20004: a bad frame also cancels a parameter write
+	for(k=0;k<XbeeTest_BufferLength;k++)
+	{
+		if(XbeeTest_Buffer[k]==Xbee_StartBit) break;
+	}
+	if(k<XbeeTest_BufferLength)
+	{
+		for(i=k+1;i<XbeeTest_BufferLength;i++)
+		{
+			XbeeTest_Buffer[i-(k+1)]=XbeeTest_Buffer[i];
+		}
+		XbeeTest_BufferArrayPointer=XbeeTest_BufferLength-(k+1);
+		XbeeTest_State=XbeeTest_StateProcessing;
+	}
+	else
+	{
+		link_reset_parser();
+	}
+}
+#endif
+
 void Motor_U1RXInterrupt(void)
 {
  	//clear the flag
  	IFS0bits.U1RXIF=0;
 //XbeeTest code only
 	#ifdef XbeeTest
-	int i=0;
-	int SumBytes=0;
- 	XbeeTest_Temp=U1RXREG;
-  	if(XbeeTest_State==XbeeTest_StateIdle)
- 	{
-		if(XbeeTest_Temp==Xbee_StartBit)
+	uint16_t now;
+
+	// F1: receiver overrun. On PIC24 the UART stops receiving while OERR is
+	// set, so before this fix one overrun left the robot deaf until a power
+	// cycle. The FIFO content no longer forms a reliable frame: flush it,
+	// clear OERR (which also resets the FIFO) and resync on the next 0xFD.
+	if(U1STAbits.OERR)
+	{
+		while(U1STAbits.URXDA)
 		{
-			XbeeTest_State=XbeeTest_StateProcessing;
+			XbeeTest_Temp=U1RXREG;
 		}
- 	}
- 	else if(XbeeTest_State==XbeeTest_StateProcessing)
- 	{
- 		XbeeTest_Buffer[XbeeTest_BufferArrayPointer]=XbeeTest_Temp;
- 		XbeeTest_BufferArrayPointer++;
- 		if(XbeeTest_BufferArrayPointer>=XbeeTest_BufferLength)//end of the package
- 		{
-			//if all bytes add up together equals 255, it is a good pack, then process
-			SumBytes=0;
-			for (i=0;i<XbeeTest_BufferLength;i++)
-			{
-				//printf("%d:%d  ",i,XbeeTest_Buffer[i]);
-				SumBytes+=XbeeTest_Buffer[i];
-			}
-			//printf("Sum:%d\n",SumBytes);
-			if(SumBytes%255==0)
-			{
-				//input data range 0~250, 125 is stop, 0 is backwards full speed, 250 is forward full speed
- 				//for Marge, the right and left is flipped, so left and right need to be flipped 	
-		 		Xbee_MOTOR_VELOCITY[0]=(XbeeTest_Buffer[0]*8-1000); 
- 				Xbee_MOTOR_VELOCITY[1]=(XbeeTest_Buffer[1]*8-1000);
-				Xbee_MOTOR_VELOCITY[2]=(XbeeTest_Buffer[2]*8-1000);
-				Xbee_Incoming_Cmd[0]=XbeeTest_Buffer[3];
-				Xbee_Incoming_Cmd[1]=XbeeTest_Buffer[4];
-				//see if this is a fan cmd
-				switch (Xbee_Incoming_Cmd[0])
- 				{ 
- 		 			case P1_Fan_Command: //new fan command coming in
- 		 				Xbee_SIDE_FAN_SPEED=Xbee_Incoming_Cmd[1];
-						Xbee_SIDE_FAN_NEW=1;
-						//Enable fan speed timer
-						Xbee_FanSpeedTimerEnabled=True;
-						Xbee_FanSpeedTimerCount=0;
-						//printf("fan data received!");
- 						break;
-					case P1_Low_Speed_Set:
-						Xbee_Low_Speed_mode=Xbee_Incoming_Cmd[1];
-						break;
-					case P1_Calibration_Flipper:
-						if(Xbee_Incoming_Cmd[1]==P1_Calibration_Flipper)
-						{
-							Xbee_Calibration=1;
-						}
-						break;
-					case P1_Restart:
-			            asm volatile("RESET");
-            			break;
-				}
-				//REG_MOTOR_VELOCITY.left=300; 
- 				//REG_MOTOR_VELOCITY.right=800;
-				//REG_MOTOR_VELOCITY.flipper=400;
-				//printf("Motor Speed Set!!\n");
-				//printf("Receive New Package! Xbee_gNewData=%d",Xbee_gNewData);
-				//printf("L:%d,R:%d,F:%d/n",Xbee_MOTOR_VELOCITY[0],Xbee_MOTOR_VELOCITY[1],Xbee_MOTOR_VELOCITY[2]);
-				Xbee_gNewData = !Xbee_gNewData;
-			}
-			//clear all the local buffer
-			XbeeTest_BufferArrayPointer=0;
-			XbeeTest_State=XbeeTest_StateIdle;
- 		}
- 	}		
+		U1STAbits.OERR=0;
+		link_count_uart_error();
+		if(XbeeTest_State!=XbeeTest_StateIdle) link_count_reject();
+		link_reset_parser();
+		return;
+	}
+
+	// F1: drain every byte in the 4-deep FIFO (one byte per interrupt let the
+	// FIFO back up after any long ISR / flash stall and eventually overrun).
+	while(U1STAbits.URXDA)
+	{
+		// FERR/PERR describe the byte at the top of the FIFO: check before reading
+		if(U1STAbits.FERR || U1STAbits.PERR)
+		{
+			XbeeTest_Temp=U1RXREG;     // discard the damaged byte
+			link_count_uart_error();
+			if(XbeeTest_State!=XbeeTest_StateIdle) link_count_reject();
+			link_reset_parser();
+			continue;
+		}
+		XbeeTest_Temp=U1RXREG;
+
+		// F1: inter-byte timeout. A frame is 7 bytes (~1.2 ms at 57600); a gap
+		// of >10 ms inside a frame means bytes were lost: drop the partial frame
+		// so the current byte can start a fresh one.
+		now=IC_ticks16();
+		if(XbeeTest_State!=XbeeTest_StateIdle &&
+		   (uint16_t)(now-link_last_byte_tick)>LINK_INTERBYTE_TIMEOUT_T4)
+		{
+			link_count_reject();
+			link_reset_parser();
+		}
+		link_last_byte_tick=now;
+
+		link_rx_byte((uint8_t)XbeeTest_Temp);
+	}
 	#endif
-//XbeeTest code ends 	
+//XbeeTest code ends
 }
 
 
 void initialize_i2c2_registers(void)
 {
+	i2c2j_init();	// 20007
 	REG_MOTOR_TEMP.left = 255;
 	REG_MOTOR_TEMP.right = 255;
 	REG_MOTOR_TEMP.board = 255;
@@ -3381,38 +3710,117 @@ static void read_stored_angle_offset(void)
   if(angle_data[2] == 0xaa)
   {
     flipper_angle_offset = angle_data[0]*256+angle_data[1];
+    flipper_offset_stored = 1;   // 20006
   }
 
 }
 
+// F3: the original stored whatever return_combined_pot_angle() returned (0xFFFF
+// when both pots are invalid) and then hung in while(1){ClrWdt();} until a power
+// cycle. Now: refuse an invalid angle, report the result in reg 98, and return
+// to the main loop (bounded time: three DEE writes, WDT cleared between them).
 void calibrate_flipper_angle_sensor(void)
 {
-  flipper_angle_offset = return_combined_pot_angle(REG_FLIPPER_FB_POSITION.pot1,REG_FLIPPER_FB_POSITION.pot2);
+  unsigned int new_offset;
 
-  //set motor speeds to 0
+  new_offset = return_combined_pot_angle(REG_FLIPPER_FB_POSITION.pot1,REG_FLIPPER_FB_POSITION.pot2);
+
+  //set motor speeds to 0 (the host must be sending 125 to arm the command anyway)
 	PWM1Duty(0);
 	PWM2Duty(0);
 	PWM3Duty(0);
 
+  if(new_offset >= 360)   // 0xFFFF = both pots invalid, 10000 = legacy invalid marker
+  {
+    flipper_cal_status = FLIPPER_CAL_REFUSED;
+    return;               // keep the previous offset, write nothing
+  }
+
+  store_flipper_offset(new_offset);
+}
+
+// 20006: DEE bank 0 words 0/1 = offset hi/lo, word 2 = 0xaa "calibrated"
+// (unchanged layout). Used by cmd 250 and by parameter id 64.
+static unsigned char store_flipper_offset(unsigned int new_offset)
+{
+  unsigned char ee_err = 0;
+  ClrWdt();
   DataEEInit();
   Nop();
-  
-  DataEEWrite( (flipper_angle_offset>>8),0);
-  Nop();
-  DataEEWrite( (flipper_angle_offset&0xff),1);
-  Nop();  
-
+  ClrWdt();
+  ee_err |= DataEEWrite( (new_offset>>8),0);
+  ClrWdt();
+  ee_err |= DataEEWrite( (new_offset&0xff),1);
+  ClrWdt();
   //write 0xaa to index 2, so we can tell if this robot has been calibrated yet
-  DataEEWrite(0xaa,2);
-  Nop();
+  ee_err |= DataEEWrite(0xaa,2);
+  ClrWdt();
 
-  //don't do anything again ever
-  while(1)
+  if(ee_err)
   {
-    ClrWdt();
-
+    flipper_cal_status = FLIPPER_CAL_FLASH_ERROR;
+    read_stored_angle_offset();   // use whatever really is in flash now
+    return 1;
   }
+  flipper_angle_offset = new_offset;
+  flipper_offset_stored = 1;
+  flipper_cal_status = FLIPPER_CAL_STORED;
+  return 0;
 }
+
+// 20006: parameter id FWP_ID_FLIPPER_OFFSET (fw_params.c, main loop only)
+uint8_t fwp_flipper_offset_write(uint16_t v)
+{
+  if(v >= 360u) return FWP_W_RANGE;
+  if(store_flipper_offset(v)) return FWP_W_STORE_ERR;
+  return FWP_W_OK;
+}
+
+uint16_t fwp_flipper_offset_read(void)
+{
+  return flipper_offset_stored ? (uint16_t)flipper_angle_offset : 0x8000u;
+}
+
+// 20006: reply gate (ADC ISR)
+static uint8_t boot_reg_available(uint8_t reg)
+{
+  return boot_diag_reg_available(boot_stage,reg);
+}
+// 20004: storage hooks for fw_params.c (parameter table in DEE bank 1).
+// Each write may stall the CPU for a flash program/pack: clear the WDT around it.
+uint16_t fwp_ee_read(uint16_t addr)
+{
+  ClrWdt();   // 20005: each read searches a whole 512-word page
+  return DataEERead(addr);
+}
+
+// 20005: DEE state for fw_params.c
+uint8_t fwp_ee_init(void)
+{
+  uint8_t r;
+  ClrWdt();
+  r = DataEEInit();
+  ClrWdt();
+  return r;
+}
+
+uint8_t fwp_ee_error(void)
+{
+  uint8_t e = dataEEFlags.expiredPage || dataEEFlags.packBeforeInit || dataEEFlags.packSkipped ||
+              dataEEFlags.IllegalAddress || dataEEFlags.pageCorrupt || dataEEFlags.writeError;
+  dataEEFlags.val = 0;
+  return e;
+}
+
+uint8_t fwp_ee_write(uint16_t val, uint16_t addr)
+{
+  uint8_t r;
+  ClrWdt();
+  r = DataEEWrite(val, addr);
+  ClrWdt();
+  return r;
+}
+
 void turn_on_power_bus_immediate(){
 	Cell_Ctrl(Cell_A,Cell_ON);
 	Cell_Ctrl(Cell_B,Cell_ON);
@@ -3543,16 +3951,15 @@ void handle_power_bus(void)
     // if the power bus is already active (like the bootloader did it)
     // then nothing to do here.
     if (Cell_A_MOS && Cell_B_MOS) {
-        RCON = 0;
         return;
     }
 
     // _POR = "we are powering on from a black or brownout"
     // _EXTR = "our reset pin was hit"
     // If the system is "warm", we can just switch the power bus back on.
-    if (!_POR && !_EXTR) {
+    // 20006: latched RCON (boot_record_cause), so POR/EXTR mean this boot
+    if (!(boot_rcon & (BD_RCON_POR | BD_RCON_EXTR))) {
         turn_on_power_bus_immediate();
-        RCON = 0;
         return;
     }
 

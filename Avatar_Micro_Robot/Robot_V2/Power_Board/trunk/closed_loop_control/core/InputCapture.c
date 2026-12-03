@@ -10,6 +10,7 @@ File: InputCapture.c
 #include <stdbool.h>      // for 'bool' boolean data type
 #include "stdhdr.h"
 #include "p24FJ256GB106.h"
+#include "../speed_ctrl.h"   // 20008: edge ring for the multi-edge speed estimate
 
 #define NO                    0
 #define YES                   (!NO)
@@ -55,6 +56,13 @@ static volatile uint32_t elapsed_times[MAX_NUM_IC_PINS] = {0};
 static volatile uint16_t periods[MAX_NUM_IC_PINS] = {0};
 static volatile int measuredMotorDirection[2] = {0};
 static volatile uint32_t time = 0;  // running number of timer3 ticks
+// F4: set by the IC ISRs on every captured edge (8-bit store = atomic); the
+// main loop clears elapsed_times[] when it sees the flag. Replaces the ISR's
+// "elapsed_times[i] = 0" which raced with the main loop's 32-bit
+// read-modify-write "elapsed_times[i] += delta" (spurious zero-speed blips).
+static volatile uint8_t edge_seen[MAX_NUM_IC_PINS] = {0};
+// 20008: capture times of the edges accepted as periods (drive tachs only)
+static volatile sc_ring_t edge_ring[2];
 
 /*---------------------------Test Harness-------------------------------------*/
 #ifdef TEST_INPUT_CAPTURE
@@ -85,7 +93,7 @@ void T4_ISR(void) {
 
 void IC1_ISR(void) {
   _IC1IF = 0;                      // clear the source of the interrupt
-  elapsed_times[0] = 0;
+  edge_seen[0] = 1;                // F4: was elapsed_times[0] = 0 (raced with main loop)
   
   static uint16_t last_value = 0;
   static int protectionTimeout = 0;
@@ -95,7 +103,7 @@ void IC1_ISR(void) {
 	// handle rollover, remove old 
   int recentMotorDirReading = M1_DIRO;
   if(recentMotorDirReading == measuredMotorDirection[0] && protectionTimeout==0){
-
+    
     unsigned int newvalue = UINT_MAX;
 
     if (last_value < current_value) newvalue = (current_value - last_value);
@@ -103,17 +111,28 @@ void IC1_ISR(void) {
 
 
     if(newvalue==0) newvalue = UINT_MAX;
-    periods[0] = newvalue;
+    // F4: after a stale timeout (65534) last_value is from an old edge (Timer5
+    // wraps every ~1.05 s), so this interval is meaningless: report 65535 (also
+    // 0 RPM in GetRPM) for this edge and measure from the next one.
+    if(periods[0] == UINT_MAX - 1) { periods[0] = UINT_MAX; sc_ring_reset(&edge_ring[0]); sc_ring_push(&edge_ring[0], current_value); }  // 20008: ring restarts here  // still 0 RPM; next edge measures
+    else { periods[0] = newvalue; sc_ring_push(&edge_ring[0], current_value); }  // 20008
     last_value = current_value;
-
-  }
-  else if(recentMotorDirReading != measuredMotorDirection[0]){
-    protectionTimeout = STALL_PROTECTION_CYCLES;
-    periods[0]= UINT_MAX;
+    
   }
   else{
-    protectionTimeout--;
+    // direction change: 5-edge filter; filtered edge: count down
+    if(recentMotorDirReading != measuredMotorDirection[0]) protectionTimeout = STALL_PROTECTION_CYCLES;
+    else protectionTimeout--;
     periods[0]= UINT_MAX;
+    // 20008 rc2: this edge becomes the reference for the next interval.
+    // Before, last_value stayed at the last accepted edge (before the stop
+    // or the reversal), so the first edge accepted after the filter
+    // reported (now - that edge) mod 2^16: any value, e.g. 32 ticks after
+    // a pause near a multiple of the 1.05 s Timer5 wrap (39 000 ERPM); the
+    // multi-edge estimate then held it until the stale timeout.
+    last_value = current_value;
+    sc_ring_reset(&edge_ring[0]);
+    sc_ring_push(&edge_ring[0], current_value);
   }
   measuredMotorDirection[0] = recentMotorDirReading;
 }
@@ -121,7 +140,7 @@ void IC1_ISR(void) {
 
 void IC2_ISR(void) {
   _IC2IF = 0;
-  elapsed_times[1] = 0;
+  edge_seen[1] = 1;                // F4: was elapsed_times[1] = 0 (raced with main loop)
   
   static uint16_t last_value = 0;
   static int protectionTimeout = 0;
@@ -130,7 +149,7 @@ void IC2_ISR(void) {
   // handle rollover, remove old
   int recentMotorDirReading = M2_DIRO;
   if(recentMotorDirReading == measuredMotorDirection[1] && protectionTimeout==0){
-
+    
     unsigned int newvalue = UINT_MAX;
 
     if (last_value < current_value) newvalue = ((current_value - last_value));
@@ -138,16 +157,18 @@ void IC2_ISR(void) {
 
 
     if (newvalue==0) newvalue = UINT_MAX;
-    periods[1] = newvalue;
+    // F4: first edge after a stale timeout: interval unknown, keep "stopped"
+    if(periods[1] == UINT_MAX - 1) { periods[1] = UINT_MAX; sc_ring_reset(&edge_ring[1]); sc_ring_push(&edge_ring[1], current_value); }  // 20008: ring restarts here  // still 0 RPM; next edge measures
+    else { periods[1] = newvalue; sc_ring_push(&edge_ring[1], current_value); }  // 20008
     last_value = current_value;
   }
-  else if(recentMotorDirReading != measuredMotorDirection[1]){
-    protectionTimeout = STALL_PROTECTION_CYCLES;
-    periods[1] = UINT_MAX;
-  }
   else{
-    protectionTimeout--;
+    if(recentMotorDirReading != measuredMotorDirection[1]) protectionTimeout = STALL_PROTECTION_CYCLES;
+    else protectionTimeout--;
     periods[1] = UINT_MAX;
+    last_value = current_value;     // 20008 rc2: as in IC1_ISR
+    sc_ring_reset(&edge_ring[1]);
+    sc_ring_push(&edge_ring[1], current_value);
   }
   measuredMotorDirection[1] = recentMotorDirReading;
 }
@@ -249,6 +270,7 @@ void IC_Init(const kICModule module,
              const uint16_t timeout) {
   timeouts[module] = timeout;
   RPns[module] = RPn;
+  periods[module] = UINT_MAX - 1;  // F4: "stopped" until the first edge (was 0 -> GetRPM divided by 0)
   
   // turn on the timing base if it not on already
   /*if (!is_timer3_running) {
@@ -289,8 +311,37 @@ void IC_Init(const kICModule module,
 }
 
 
+// F1: low 16 bits of the Timer4 tick counter (3.95 kHz). A single 16-bit
+// load, so it is atomic; used by the UART RX ISR for the inter-byte timeout.
+uint16_t IC_ticks16(void) {
+  return (uint16_t)time;
+}
+
 unsigned int IC_period(const kICModule module) {
   return periods[module];
+}
+
+// 20004: stale timeout as a runtime parameter (main loop only, like
+// IC_UpdatePeriods, so the 32-bit store does not race).
+void IC_SetTimeout(const kICModule module, const uint16_t timeout) {
+  timeouts[module] = timeout;
+}
+
+// 20004: Timer4 ticks since the last edge (reset by IC_UpdatePeriods when it
+// sees edge_seen[]). Main loop only.
+uint32_t IC_since_edge_t4(const kICModule module) {
+  return elapsed_times[module];
+}
+
+// 20008: copy of the edge ring of a drive tach (kIC01/kIC02) and Timer5 now,
+// taken with interrupts held off so the copy and "now" belong together.
+// Main loop only. A channel without a ring reports no edges.
+void IC_edges(const kICModule module, sc_edges_t *e) {
+  if (module > kIC02) { e->n = 0; e->now = TMR5; return; }
+  __builtin_disi(0x3FFF);
+  sc_ring_copy(&edge_ring[module], e);
+  e->now = TMR5;
+  DISICNT = 0;                     // interrupts back on
 }
 
 int MotorDirection(int Channel){
@@ -316,7 +367,12 @@ void IC_UpdatePeriods(void) {
       delta_time = current_time - last_time;
     }
     //delta_time = (current_time - last_time); // not OK ON ROLLOVER!
-    elapsed_times[i] += delta_time;
+    if (edge_seen[i]) {            // F4: edge since last pass -> restart the stale timer
+      edge_seen[i] = 0;
+      elapsed_times[i] = 0;
+    } else {
+      elapsed_times[i] += delta_time;
+    }
     // NB: be consistent in units of timer4 ticks
     if ((timeouts[i] * T4_TICKS_PER_MS) < elapsed_times[i]) {
       //The value chosen (65534) is useful for debugging. Still means 0 speed.
@@ -373,7 +429,7 @@ static void InitIC1(const uint8_t RPn) {
   //IC1CON1bits.ICTSEL = 0;   // use Timer3 as the time base
   IC1CON1bits.ICTSEL = 0b011;   // use Timer5 as the time base
   IC1CON1bits.ICI = 0b00;   // fire the interrupt every capture event
-  IC1CON1bits.ICM = 0b011;  // capture event on every rising edge
+  IC1CON1bits.ICM = 0b001;  // capture event on EVERY edge (not just every rising anymore)
   //IPC0bits.IC1IP2 = 0; //set lower priority
   
   //PPS_MapPeripheral(RPn, INPUT, FN_IC1);
@@ -393,7 +449,7 @@ static void InitIC2(const uint8_t RPn) {
 //  IC2CON1bits.ICTSEL = 0;
   IC2CON1bits.ICTSEL = 0b011;   // use Timer5 as the time base
   IC2CON1bits.ICI = 0b00;
-  IC2CON1bits.ICM = 0b011;      // capture event on every rising edge
+  IC2CON1bits.ICM = 0b001;      // capture event on EVERY edge (not just every rising anymore)
   //IPC1bits.IC2IP2 = 0; //set lower priority
 
   IC2InterruptUserFunction=IC2_ISR;

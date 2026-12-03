@@ -31,6 +31,11 @@ void block_ms(unsigned int ms)
 
                                 for(j=0;j<ms;j++);
 
+                                // 20005: the WDT (~0.53 s) used to run through
+                                // the whole delay; ISR load stretches a
+                                // block_ms(250) to the WDT period.
+                                ClrWdt();
+
                 }
 
 }
