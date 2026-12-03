@@ -1,5 +1,6 @@
 /*
- * fw_params.c -- see fw_params.h.  20005: DEE-checked load, fwp_get/fwp_guard.  No hardware access; storage goes through
+ * fw_params.c -- see fw_params.h.  20005: DEE-checked load, fwp_get/fwp_guard.
+ * 20006: id 64 = flipper offset (outside the table), reg 156.  No hardware access; storage goes through
  * fwp_ee_read()/fwp_ee_write() so tools/hosttest can compile this file.
  *
  * Defaults: everything that existed in 20003 keeps its 20003 value
@@ -273,7 +274,9 @@ uint8_t fwp_service(void)
     v = fwp_pend_val;
     code = fwp_pend_code;
     fwp_pend = 0;
-    if (code == 0) {
+    if (code == 0 && id == FWP_ID_FLIPPER_OFFSET) {
+      code = fwp_flipper_offset_write(v);            /* 20006 */
+    } else if (code == 0) {
       code = fwp_set(id, v);
       if (code == FWP_W_OK) changed = 1;
     }
@@ -357,9 +360,10 @@ uint16_t fwp_register(uint8_t reg, uint8_t *handled)
     case 108: return fwp_write_count & 0x7FFFu;
     case 138: return ((uint16_t)fwp_save_count << 8) | fwp_save_result;
     case 140: return sel;
-    case 142: return sel < FWP_COUNT ? fwp_meta[sel].min : 0x8000u;
-    case 144: return sel < FWP_COUNT ? fwp_meta[sel].max : 0x8000u;
+    case 142: return sel < FWP_COUNT ? fwp_meta[sel].min : sel == FWP_ID_FLIPPER_OFFSET ? 0u : 0x8000u;
+    case 144: return sel < FWP_COUNT ? fwp_meta[sel].max : sel == FWP_ID_FLIPPER_OFFSET ? 359u : 0x8000u;
     case 146: return sel < FWP_COUNT ? fwp_meta[sel].def : 0x8000u;
+    case 156: return fwp_flipper_offset_read();      /* 20006 */
   }
   *handled = 0;
   return 0x8000u;

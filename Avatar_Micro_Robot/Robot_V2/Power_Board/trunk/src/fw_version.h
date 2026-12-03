@@ -40,7 +40,7 @@
     | (FW_HASH_IS_CONTENT ? FW_BUILD_FLAG_CONTENT_HASH : 0u))
 
 /* BuildNO values that must never be produced again (field ambiguity). */
-#if (FW_BUILD_NO == 10009u) || (FW_BUILD_NO == 20001u) || (FW_BUILD_NO == 20002u) || (FW_BUILD_NO == 20003u) || (FW_BUILD_NO == 20004u) || (FW_BUILD_NO >= 32768u)
+#if (FW_BUILD_NO == 10009u) || (FW_BUILD_NO == 20001u) || (FW_BUILD_NO == 20002u) || (FW_BUILD_NO == 20003u) || (FW_BUILD_NO == 20004u) || (FW_BUILD_NO == 20005u) || (FW_BUILD_NO >= 32768u)
 #error "FW_BUILD_NO is reserved or >= 32768 (driver reads it as int16)"
 #endif
 
@@ -80,8 +80,11 @@
 #define CAP2_FLIPPER_MIN        (1u << 4)  /* flipper minimum effort parameter            */
 #define CAP2_LOWV_STATUS        (1u << 5)  /* low-voltage warning bit (no actuation)      */
 #define CAP2_BOOT_DIAG          (1u << 6)  /* 20005: regs 148/150/152, reg 104 bits 7/8, guarded params */
+#define CAP2_INIT_GATE          (1u << 7)  /* 20006: reg 154 boot stage; other regs 0x8000 until 0x00FF */
+#define CAP2_FLIPPER_OFFSET_ID  (1u << 8)  /* 20006: param id 64 = flipper offset, reg 156 */
 
 #define FW_CAPABILITIES2 ( CAP2_PARAM_TABLE | CAP2_CLOSED_LOOP_V2 | CAP2_LOOP_TELEMETRY \
-    | CAP2_PARAM_SAVE | CAP2_FLIPPER_MIN | CAP2_LOWV_STATUS | CAP2_BOOT_DIAG )
+    | CAP2_PARAM_SAVE | CAP2_FLIPPER_MIN | CAP2_LOWV_STATUS | CAP2_BOOT_DIAG \
+    | CAP2_INIT_GATE | CAP2_FLIPPER_OFFSET_ID )
 
 #endif /* FW_VERSION_H */

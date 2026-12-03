@@ -66,6 +66,10 @@ enum {
 #define FWP_W_ABORTED        4u   /* hi received, then a different frame */
 #define FWP_W_NOT_NEUTRAL    5u
 #define FWP_W_BUSY           6u
+#define FWP_W_STORE_ERR      7u   /* 20006: flipper offset: DEE write failed */
+
+/* 20006: ids outside the table (not saved by 244, not touched by 245) */
+#define FWP_ID_FLIPPER_OFFSET 64u /* degrees 0..359, stored at once in DEE bank 0 (as cmd 250); reg 156 */
 
 /* reg 104 PARAM_STATUS */
 #define FWP_S_LOADED         0x0001u  /* table came from DEE at boot */
@@ -118,7 +122,9 @@ uint16_t fwp_register(uint8_t reg, uint8_t *handled);
 uint16_t fwp_ee_read(uint16_t addr);
 uint8_t  fwp_ee_write(uint16_t val, uint16_t addr);
 uint8_t  fwp_ee_init(void);          /* 20005: DataEEInit(), 0 = ok */
-uint8_t  fwp_ee_error(void);         /* 20005: != 0 if the DEE reported an error since the last call (clears it);
+uint8_t  fwp_ee_error(void);
+uint8_t  fwp_flipper_offset_write(uint16_t v);   /* 20006: FWP_W_OK / _RANGE / _STORE_ERR */
+uint16_t fwp_flipper_offset_read(void);          /* 20006: 0..359, 0x8000 = never calibrated */         /* 20005: != 0 if the DEE reported an error since the last call (clears it);
                                         "address never written" is not an error */
 
 #endif

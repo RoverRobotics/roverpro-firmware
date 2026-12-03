@@ -254,6 +254,7 @@ uint16_t fw_capabilities(void)
 /* 20005: device_robot_motor.c */
 extern uint16_t boot_abnormal_resets;
 extern uint16_t boot_last_trap;
+extern volatile uint8_t boot_stage;                    /* 20006 */
 uint16_t boot_rcon_register(void);
 
 /* reply builder for registers >= 100 (ADC ISR); 0x8000 = unsupported */
@@ -266,6 +267,7 @@ uint16_t closed_loop_register(uint8_t reg)
     case 148: return boot_rcon_register();             /* 20005 */
     case 150: return boot_abnormal_resets & 0x7FFFu;   /* 20005 */
     case 152: return boot_last_trap;                   /* 20005 */
+    case 154: return boot_stage;                       /* 20006 */
     case 110: return cl_mode;
     case 112: return tel_faults;
     case 114: return tel_sticky;

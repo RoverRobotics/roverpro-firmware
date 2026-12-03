@@ -26,6 +26,22 @@
 #define BOOT_TRAP_STACK 3u
 #define BOOT_TRAP_MATH  4u
 
+/* 20006: reg 154 BOOT_STAGE.  Until READY every register except 40,
+ * 72..92, 100 and 154 answers 0x8000 (CAP2_INIT_GATE). */
+#define BOOT_STAGE_START      1u  /* reset cause latched, waiting 100 ms        */
+#define BOOT_STAGE_MC_INI     2u  /* peripherals, UART up; power bus bring-up   */
+#define BOOT_STAGE_POWER_BUS  3u  /* bus on; fan controller init (fan burst)    */
+#define BOOT_STAGE_FAN        4u  /* DEE: flipper offset, parameter table       */
+#define BOOT_STAGE_PARAMS     5u  /* table loaded; tach/loop/USB init           */
+#define BOOT_STAGE_READY      0x00FFu  /* main loop running                     */
+
+/* 20006: may register reg be answered at this boot stage? */
+static inline uint8_t boot_diag_reg_available(uint8_t stage, uint8_t reg)
+{
+  if (stage == BOOT_STAGE_READY) return 1;
+  return reg == 40 || (reg >= 72 && reg <= 92) || reg == 100 || reg == 154;
+}
+
 /* count and trap live in persistent RAM (garbage after power-up).
  * Power-up, brown-out and MCLR start afresh; WDT, trap, illegal opcode
  * and configuration mismatch resets are counted. */

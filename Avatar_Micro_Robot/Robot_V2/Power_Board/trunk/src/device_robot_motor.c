@@ -183,6 +183,9 @@ int I2C2Channel=Available;
 int I2C3Channel=Available;
 
 unsigned int flipper_angle_offset = 0;
+static unsigned char flipper_offset_stored = 0;   // 20006: DEE holds a calibration (reg 156)
+static unsigned char store_flipper_offset(unsigned int new_offset);
+static uint8_t boot_reg_available(uint8_t reg);
 void calibrate_flipper_angle_sensor(void);
 static void read_stored_angle_offset(void);
 
@@ -317,6 +320,10 @@ void ClearCurrentCtrlData(int Channel)
 // clears RCON, so it is latched here first.  The persistent variables are not
 // touched by the C start-up code: they survive WDT/trap/software resets.
 uint16_t boot_rcon=0;
+// 20006: init progress, reg 154 (BOOT_STAGE_READY once the main loop runs).
+// Until then the reply builder answers 0x8000 for everything except the
+// identity registers, so a host can never read the pre-load zeros.
+volatile uint8_t boot_stage=0;
 uint16_t boot_abnormal_resets __attribute__((persistent));
 uint16_t boot_trap_code __attribute__((persistent));
 uint16_t boot_last_trap=0;
@@ -325,6 +332,12 @@ static void boot_record_cause(void)
 {
   boot_rcon=RCON;
   boot_diag_record(boot_rcon,&boot_abnormal_resets,&boot_trap_code,&boot_last_trap);
+  // 20006: RCON bits are sticky. Without a bootloader nothing cleared POR, so
+  // every later cmd-230/WDT reset took the slow pulsed bus bring-up (up to
+  // ~14 s with the bus off: the computer browned out). handle_power_bus()
+  // now decides on the latched value; a real power-up still pulses.
+  RCON=0;
+  boot_stage=BOOT_STAGE_START;
 }
 
 uint16_t boot_rcon_register(void)
@@ -364,6 +377,7 @@ void DeviceRobotMotorInit()
 //  turn_on_power_bus_new_method();
 
 	MC_Ini();
+  boot_stage=BOOT_STAGE_MC_INI;   // 20006
 
 	#ifndef XbeeTest
 // this will disable the Xbee Uart TX and RX setting, skip this.
@@ -371,6 +385,7 @@ void DeviceRobotMotorInit()
 	#endif
 
   handle_power_bus();
+  boot_stage=BOOT_STAGE_POWER_BUS;   // 20006
 
   //turn_on_power_bus_hybrid_method();
 
@@ -400,6 +415,7 @@ void DeviceRobotMotorInit()
 	initialize_i2c3_registers();
 
   //read flipper position from flash, and put it into a module variable
+  boot_stage=BOOT_STAGE_FAN;   // 20006
   ClrWdt();   // 20005: every init step below starts with a fresh WDT period
   read_stored_angle_offset();
   ClrWdt();
@@ -408,6 +424,7 @@ void DeviceRobotMotorInit()
   // defaults + reg 104 status bits if absent, CRC/layout/range bad
   // 20005: also DEE init/read errors and unstable reads -> defaults
   fwp_load();
+  boot_stage=BOOT_STAGE_PARAMS;   // 20006
   ClrWdt();
 
   //init variables for closed loop control
@@ -523,6 +540,8 @@ void Device_MotorController_Process()
 	Xbee_FanSpeedTimerCount=0;
   }
 	#endif
+
+  boot_stage=BOOT_STAGE_READY;   // 20006: first main-loop pass, init finished
 
   // 20004: apply parameter writes / save / defaults posted by the RX ISR
   if(fwp_service())
@@ -2182,6 +2201,9 @@ void I2C3ResigsterWrite(int8_t ICAddW, int8_t RegAdd, int8_t Data)
 
 }
 
+// 20006: boot fan burst, in 2 x block_ms(250) steps (was 10)
+#define FAN_BOOT_BURST_STEPS 2
+
 void FANCtrlIni()
 {
 
@@ -2214,7 +2236,9 @@ void FANCtrlIni()
 	REG_MOTOR_SIDE_FAN_SPEED = 48;
 
 	writeI2C2Reg(FAN_CONTROLLER_ADDRESS,0x0B,240);
-  for(i=0;i<10;i++)
+  // 20006: full-speed fan burst 2 x 0.5 s (was 10 x, ~8 s real: block_ms runs
+  // ~1.6x slow at -O0). Nothing else waits on it; the bus is already up.
+  for(i=0;i<FAN_BOOT_BURST_STEPS;i++)
   {
   	ClrWdt();
     block_ms(250);
@@ -3187,6 +3211,12 @@ void  Motor_ADC1Interrupt(void)
 				XbeeTest_UART_Buffer[2]=(uint8_t)XbeeTest_Temp_u16;
 				break;
  		}
+		// 20006: until init has finished only the identity registers answer
+		if(!boot_reg_available(XbeeTest_UART_DataNO))
+		{
+			XbeeTest_UART_Buffer[1]=0x80;
+			XbeeTest_UART_Buffer[2]=0x00;
+		}
 		//add checksum of the package
 		XbeeTest_UART_Buffer[3]=255-(XbeeTest_UART_Buffer[0]+XbeeTest_UART_Buffer[1]+XbeeTest_UART_Buffer[2])%255;
 		// clear incoming command
@@ -3643,6 +3673,7 @@ static void read_stored_angle_offset(void)
   if(angle_data[2] == 0xaa)
   {
     flipper_angle_offset = angle_data[0]*256+angle_data[1];
+    flipper_offset_stored = 1;   // 20006
   }
 
 }
@@ -3654,7 +3685,6 @@ static void read_stored_angle_offset(void)
 void calibrate_flipper_angle_sensor(void)
 {
   unsigned int new_offset;
-  unsigned char ee_err = 0;
 
   new_offset = return_combined_pot_angle(REG_FLIPPER_FB_POSITION.pot1,REG_FLIPPER_FB_POSITION.pot2);
 
@@ -3669,6 +3699,14 @@ void calibrate_flipper_angle_sensor(void)
     return;               // keep the previous offset, write nothing
   }
 
+  store_flipper_offset(new_offset);
+}
+
+// 20006: DEE bank 0 words 0/1 = offset hi/lo, word 2 = 0xaa "calibrated"
+// (unchanged layout). Used by cmd 250 and by parameter id 64.
+static unsigned char store_flipper_offset(unsigned int new_offset)
+{
+  unsigned char ee_err = 0;
   ClrWdt();
   DataEEInit();
   Nop();
@@ -3685,10 +3723,31 @@ void calibrate_flipper_angle_sensor(void)
   {
     flipper_cal_status = FLIPPER_CAL_FLASH_ERROR;
     read_stored_angle_offset();   // use whatever really is in flash now
-    return;
+    return 1;
   }
   flipper_angle_offset = new_offset;
+  flipper_offset_stored = 1;
   flipper_cal_status = FLIPPER_CAL_STORED;
+  return 0;
+}
+
+// 20006: parameter id FWP_ID_FLIPPER_OFFSET (fw_params.c, main loop only)
+uint8_t fwp_flipper_offset_write(uint16_t v)
+{
+  if(v >= 360u) return FWP_W_RANGE;
+  if(store_flipper_offset(v)) return FWP_W_STORE_ERR;
+  return FWP_W_OK;
+}
+
+uint16_t fwp_flipper_offset_read(void)
+{
+  return flipper_offset_stored ? (uint16_t)flipper_angle_offset : 0x8000u;
+}
+
+// 20006: reply gate (ADC ISR)
+static uint8_t boot_reg_available(uint8_t reg)
+{
+  return boot_diag_reg_available(boot_stage,reg);
 }
 // 20004: storage hooks for fw_params.c (parameter table in DEE bank 1).
 // Each write may stall the CPU for a flash program/pack: clear the WDT around it.
@@ -3855,16 +3914,15 @@ void handle_power_bus(void)
     // if the power bus is already active (like the bootloader did it)
     // then nothing to do here.
     if (Cell_A_MOS && Cell_B_MOS) {
-        RCON = 0;
         return;
     }
 
     // _POR = "we are powering on from a black or brownout"
     // _EXTR = "our reset pin was hit"
     // If the system is "warm", we can just switch the power bus back on.
-    if (!_POR && !_EXTR) {
+    // 20006: latched RCON (boot_record_cause), so POR/EXTR mean this boot
+    if (!(boot_rcon & (BD_RCON_POR | BD_RCON_EXTR))) {
         turn_on_power_bus_immediate();
-        RCON = 0;
         return;
     }
 
