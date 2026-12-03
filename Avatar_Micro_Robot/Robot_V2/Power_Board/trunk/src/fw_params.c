@@ -49,12 +49,25 @@
  *    programs it, 50 % while the tracks move.  Minimums keep each of them
  *    from being switched off except FAN_MOTION_MIN (0 = no motion floor;
  *    the chip's own profile still runs).
+ *
+ * 20008 (docs/closed-loop.md):
+ *  - KP 150 -> 250: with the multi-edge estimate the measurement noise is
+ *    lower, so the higher gain no longer turns noise into effort.
+ *  - EST_EDGES 6 / EST_WIN_MS 40 / EST_DECAY 150: speed from up to 6 edge
+ *    intervals within 40 ms; decay only after 1.5 mean periods without an
+ *    edge.
+ *  - KS_RUN_*: running friction from the J2 jack sweep (line through the
+ *    steady points above break-away, kV fixed): 60.6 / 62.1 / 59.6 / 62.5
+ *    duty; the break-away KS_* stay for the effort step at the start.
+ *  - KA 900 = tau * kV (0.05 s * 0.0184) of the unloaded jack track.
+ *  - V_BREAK, KV_HI, KP_LO 0 = off (kept for the ground session).
+ *  - CL_FLAGS 3 = slew-aware integration + start without P.
  */
 #include "fw_params.h"
 
 const fwp_meta_t fwp_meta[FWP_COUNT] = {
   /*  def    min    max */
-  {   150,     0, 10000 },  /* KP            */
+  {   250,     0, 10000 },  /* KP            20008: was 150 */
   {    60,     0, 10000 },  /* KI            */
   {   640,     0,  3000 },  /* KS_L (forward) */
   {   720,     0,  3000 },  /* KS_R (forward) */
@@ -86,6 +99,20 @@ const fwp_meta_t fwp_meta[FWP_COUNT] = {
   {    40,    25,    50 },  /* FAN_T_START   20007 protection (FANCtrlIni value) */
   {    50,    30,    70 },  /* FAN_T_FULL    20007 protection (FANCtrlIni value); used as >= start + 4 */
   {   120,     0,   240 },  /* FAN_MOTION_MIN 20007 protection (50 %) */
+  {     6,     0,     7 },  /* EST_EDGES     20008 */
+  {    40,     5,   200 },  /* EST_WIN_MS    20008 */
+  {   150,   100,   400 },  /* EST_DECAY     20008 */
+  {   606,     0,  3000 },  /* KS_RUN_L      20008 */
+  {   621,     0,  3000 },  /* KS_RUN_R      20008 */
+  {   596,     0,  3000 },  /* KS_RUN_L_REV  20008 */
+  {   625,     0,  3000 },  /* KS_RUN_R_REV  20008 */
+  {     0,     0,  5000 },  /* V_BREAK       20008 */
+  {   900,     0, 10000 },  /* KA            20008 */
+  {     0,     0,  2000 },  /* KV_HI         20008 */
+  { 14000,  1000, 32000 },  /* V_KNEE        20008 */
+  {     0,     0, 10000 },  /* KP_LO         20008 */
+  {     0,     0, 10000 },  /* V_SCHED       20008 */
+  {     3,     0,     3 },  /* CL_FLAGS      20008 */
 };
 
 uint16_t fwp_val[FWP_COUNT];
@@ -212,6 +239,7 @@ void fwp_load(void)
   }
   /* 20007: the current layout, or the 20004..20006 one (same ids, fewer) */
   if (tmp[0] == FWP_LAYOUT_WORD) n = FWP_COUNT;
+  else if (tmp[0] == FWP_LAYOUT_WORD_20007) n = FWP_COUNT_V1_20007;
   else if (tmp[0] == FWP_LAYOUT_WORD_20004) n = FWP_COUNT_V1_20004;
   else {
     fwp_status |= FWP_S_LAYOUT_FAIL;
@@ -221,7 +249,8 @@ void fwp_load(void)
     fwp_status |= FWP_S_EE_FAIL;
     goto out;
   }
-  if (tmp[0] != (n == FWP_COUNT ? FWP_LAYOUT_WORD : FWP_LAYOUT_WORD_20004)) {   /* changed between the two reads */
+  if (tmp[0] != (n == FWP_COUNT ? FWP_LAYOUT_WORD : n == FWP_COUNT_V1_20007 ? FWP_LAYOUT_WORD_20007
+                                                                          : FWP_LAYOUT_WORD_20004)) {   /* changed between the two reads */
     fwp_status |= FWP_S_EE_FAIL;
     goto out;
   }
@@ -229,11 +258,15 @@ void fwp_load(void)
     fwp_status |= FWP_S_CRC_FAIL;
     goto out;
   }
-  if (n != FWP_COUNT) {
+  if (n == FWP_COUNT_V1_20004) {
     /* 20007: "0 = off" in an old table was the old default; the slews now
      * have non-zero defaults (and SP_ACCEL no longer accepts 0) */
     if (tmp[1 + FWP_SP_ACCEL] == 0u) tmp[1 + FWP_SP_ACCEL] = fwp_meta[FWP_SP_ACCEL].def;
     if (tmp[1 + FWP_SP_DECEL] == 0u) tmp[1 + FWP_SP_DECEL] = fwp_meta[FWP_SP_DECEL].def;
+  }
+  if (n != FWP_COUNT) {
+    /* 20008: the old KP default goes with the old single-period estimate */
+    if (tmp[1 + FWP_KP] == 150u) tmp[1 + FWP_KP] = fwp_meta[FWP_KP].def;
   }
   for (i = 0; i < n; i++) {
     if (tmp[1 + i] < fwp_meta[i].min || tmp[1 + i] > fwp_meta[i].max) {

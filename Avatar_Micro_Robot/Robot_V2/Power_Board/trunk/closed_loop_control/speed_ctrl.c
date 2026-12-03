@@ -21,6 +21,9 @@ void sc_reset(sc_side_t *s, const sc_gains_t *g)
   s->fb_ok = 0;
   s->faults = 0;
   s->latched = 0;
+  s->sp_prev = 0.0f;
+  s->noread = 0;
+  s->base = 0.0f;
   /* s->meas is kept: it tracks the real track speed in every mode */
 }
 
@@ -50,6 +53,78 @@ uint8_t sc_tach(uint16_t period, uint32_t since_edge_t4, int8_t sign, float *erp
   return SC_TACH_OK;
 }
 
+/* 20008: edge ring (see speed_ctrl.h).  Called from the IC ISRs. */
+void sc_ring_push(volatile sc_ring_t *r, uint16_t capture)
+{
+  uint8_t h = (uint8_t)((r->head + 1u) & (SC_RING_N - 1u));
+  r->ts[h] = capture;
+  r->head = h;
+  if (r->n < SC_RING_N) r->n++;
+}
+
+void sc_ring_reset(volatile sc_ring_t *r)
+{
+  r->n = 0;
+}
+
+void sc_ring_copy(const volatile sc_ring_t *r, sc_edges_t *e)
+{
+  uint8_t i, h = r->head;
+  e->n = r->n;
+  for (i = 0; i < e->n; i++) e->ts[i] = r->ts[(uint8_t)(h - i) & (SC_RING_N - 1u)];
+}
+
+/* 20008: speed from up to max_edges consecutive edge intervals that end at
+ * the newest edge and span at most win ticks (at least one interval).
+ * Averaging whole intervals removes the edge-to-edge spacing error of the
+ * hall/tach pattern and the 16 us quantisation of a single short period;
+ * the window limit keeps the lag bounded at low speed.  With no ring data
+ * (fewer than 2 edges since the last reset) the single period is used, as
+ * in 20007.  All differences are modulo 2^16 (Timer5 wraps every 1.05 s;
+ * every span used is below the 253 ms stale timeout). */
+uint8_t sc_est(const sc_edges_t *e, uint16_t period, int8_t sign, uint8_t max_edges,
+               uint16_t win, uint16_t decay, float *erpm, uint8_t *used)
+{
+  uint8_t k = 1;
+  uint16_t span, age;
+  float v;
+  *used = 0;
+  if (period >= 65534u) {           /* stale, first edge, direction filter: as 20007 */
+    *erpm = 0.0f;
+    return SC_TACH_NONE;
+  }
+  if (period < SC_PERIOD_MIN) {
+    *erpm = 0.0f;
+    return SC_TACH_BAD;
+  }
+  if (max_edges >= SC_RING_N) max_edges = SC_RING_N - 1u;
+  if (e->n >= 2u) {
+    while ((uint8_t)(k + 1u) < e->n && (uint8_t)(k + 1u) <= max_edges &&
+           (uint16_t)(e->ts[0] - e->ts[k + 1u]) <= win) k++;
+    span = (uint16_t)(e->ts[0] - e->ts[k]);
+    if (span < (uint16_t)(k * SC_PERIOD_MIN)) {
+      *erpm = 0.0f;
+      return SC_TACH_BAD;
+    }
+    age = (uint16_t)(e->now - e->ts[0]);
+  } else {
+    k = 1;
+    span = period;
+    age = 0;                        /* no edge time known: no decay */
+  }
+  v = SC_ERPM_PER_INV_TICK * (float)k / (float)span;
+  /* no edge for longer than decay/100 mean periods (span / k): the track
+   * is slowing down; the speed is at most decay/100 edges per elapsed
+   * time (integer test, one division only when it applies) */
+  if (decay >= 100u && (uint32_t)age * 100u * k > (uint32_t)span * decay) {
+    float vd = SC_ERPM_PER_INV_TICK * 0.01f * (float)decay / (float)age;
+    if (vd < v) v = vd;
+  }
+  *used = k;
+  *erpm = sign < 0 ? -v : v;
+  return SC_TACH_OK;
+}
+
 /* Rate-limit the setpoint.  A magnitude decrease uses decel, an increase
  * accel; a sign change first goes to 0.  A rate of 0 means unlimited. */
 float sc_slew(float cur, float tgt, float accel, float decel, float dt)
@@ -68,7 +143,8 @@ float sc_step(sc_side_t *s, const sc_gains_t *g, float sp_cmd,
               float meas_raw, uint8_t tach_state, uint16_t current,
               uint8_t stop_now)
 {
-  float sgn, spa, m, e, ff, ni, cap, ua, p, ks, up, lim;
+  float sgn, spa, m, e, ff, ni, cap, cap_hard, ua, p, ks, up, lim, kr, kp, acc;
+  uint8_t hold;
   uint8_t f = 0;
 
   /* measured speed: runs in every state so telemetry stays live */
@@ -97,8 +173,13 @@ float sc_step(sc_side_t *s, const sc_gains_t *g, float sp_cmd,
   }
 
   sgn = s->sp > 0.0f ? 1.0f : -1.0f;
-  if (s->u * sgn < 0.0f) s->integ = 0.0f;   /* direction changed */
+  if (s->u * sgn < 0.0f) { s->integ = 0.0f; s->sp_prev = 0.0f; s->base = 0.0f; }   /* direction changed */
   spa = sc_absf(s->sp);
+  /* 20008: setpoint acceleration (magnitude), for the ka term */
+  acc = (spa - s->sp_prev) * (1.0f / SC_DT_S);
+  if (acc > SC_ACC_MAX) acc = SC_ACC_MAX;
+  else if (acc < -SC_ACC_MAX) acc = -SC_ACC_MAX;
+  s->sp_prev = spa;
   m = sgn * s->meas;                         /* speed in the commanded direction */
 
   /* no tach while driving hard = broken sensor or stalled track */
@@ -126,6 +207,7 @@ float sc_step(sc_side_t *s, const sc_gains_t *g, float sp_cmd,
   if (s->u_cap > g->u_max) s->u_cap = g->u_max;
   if (s->u_cap < 1.0f) s->u_cap = 1.0f;
   cap = s->u_cap;
+  cap_hard = cap;
 
   ks = sgn > 0.0f ? g->ks : g->ks_rev;
   /* 20007: effort rise limit.  Up to kS at once (the break-away the open
@@ -133,25 +215,82 @@ float sc_step(sc_side_t *s, const sc_gains_t *g, float sp_cmd,
    * the cap, so the integrator does not wind up against it */
   if (g->u_slew > 0.0f) {
     up = s->u * sgn > 0.0f ? sc_absf(s->u) : 0.0f;
+    /* 20008 (SC_FL_AW_SLEW): measured from the higher of the last effort
+     * and the last ff + I, so one low reading (a negative p) does not pull
+     * the limit below the noise-free effort for the next sample */
+    if ((g->flags & SC_FL_AW_SLEW) && up < s->base) up = s->base;
     if (up < ks) up = ks;
     lim = up + g->u_slew * SC_DT_S;
     if (lim < cap) cap = lim;
   }
 
-  ff = ks + g->kv * spa;
+  /* 20008: friction term.  The break-away kS is needed only to start;
+   * a moving track needs the lower running friction (jack sweep: 4..13
+   * duty less), so the term blends from ks at standstill to ks_run at
+   * v_break.  kv_hi adds the extra effort per ERPM the motors need at
+   * high speed; ka the effort that accelerates the track with the
+   * setpoint ramp (tau * kV), so the PI does not have to lag to make it. */
+  kr = sgn > 0.0f ? g->ks_run : g->ks_run_rev;
+  if (kr > 0.0f) {
+    if (g->v_break > 0.0f && m < g->v_break)
+      ks = kr + (ks - kr) * (m > 0.0f ? 1.0f - m / g->v_break : 1.0f);
+    else
+      ks = kr;
+  }
+  ff = ks + g->kv * spa + g->ka * acc;
+  if (g->kv_hi > 0.0f && spa > g->v_knee) ff += g->kv_hi * (spa - g->v_knee);
+  if (ff < 0.0f) ff = 0.0f;
+  /* 20008: proportional gain kp_lo up to v_sched, kp from 2 * v_sched */
+  kp = g->kp;
+  if (g->kp_lo > 0.0f && g->v_sched > 0.0f && spa < 2.0f * g->v_sched) {
+    if (spa <= g->v_sched) kp = g->kp_lo;
+    else kp = g->kp_lo + (g->kp - g->kp_lo) * (spa - g->v_sched) / g->v_sched;
+  }
   if (s->latched & SC_F_TACH) {
     s->integ = 0.0f;
     ua = ff;
   } else {
     e = spa - m;
-    p = g->kp * e;
+    p = kp * e;
+    /* 20008 (SC_FL_START): no speed reading yet (standing, or the first
+     * edges after a start): the error is the whole setpoint and its P
+     * share alone would drive a creep setpoint to 2..3 times its speed
+     * before the first reading arrives; leave the start to FF + I */
+    if ((g->flags & SC_FL_START) && tach_state != SC_TACH_OK) {
+      p = 0.0f;
+      /* nor I while the first two edges at the setpoint speed (20 s / ERPM
+       * each) plus 30 ms can still be on their way; after that the
+       * integral raises the effort until the track breaks away */
+      if (s->noread < 0xFFFFu) s->noread++;
+      if ((float)s->noread * SC_DT_S < 40.0f / spa + 0.03f) e = 0.0f;
+    } else {
+      s->noread = 0;
+    }
     ni = s->integ + g->ki * e * SC_DT_S;
     if (ni > g->i_max) ni = g->i_max;
     else if (ni < -g->i_max) ni = -g->i_max;
     ua = ff + p + ni;
-    /* conditional integration: no integrating further into a limit */
-    if (!((ua > cap && e > 0.0f) || (ua < 1.0f && e < 0.0f))) s->integ = ni;
+    /* conditional integration: no integrating further into a limit.
+     * 20008 (SC_FL_AW_SLEW): the effort rise limit no longer freezes the
+     * integral.  Freezing it whenever ff + p + i was above the limit let
+     * the noise in p (a reading below the setpoint pushes p up past the
+     * limit, one above never does) stop the integral on low readings only,
+     * which biased the speed low at steady state (bench: -2..-6 % at
+     * 0.2..0.5 m/s, -10 % at 2.5 m/s).  Instead the integral may rise only
+     * as far as the limit leaves room for ff + i (never below its last
+     * value), so a long rise still cannot wind it up. */
+    if (g->flags & SC_FL_AW_SLEW) {
+      hold = (e > 0.0f && ua > cap_hard) || (ua < 1.0f && e < 0.0f);
+      if (!hold && e > 0.0f && ff + ni > cap) {
+        ni = cap - ff;
+        if (ni < s->integ) ni = s->integ;
+      }
+    } else {
+      hold = (ua > cap && e > 0.0f) || (ua < 1.0f && e < 0.0f);
+    }
+    if (!hold) s->integ = ni;
     ua = ff + p + s->integ;
+    s->base = ff + s->integ;
   }
 
   if (ua >= cap) { ua = cap; f |= SC_F_SAT; }   /* 20007: incl. the effort rise limit */

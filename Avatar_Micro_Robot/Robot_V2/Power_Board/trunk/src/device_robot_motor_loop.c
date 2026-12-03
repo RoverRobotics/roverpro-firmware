@@ -15,6 +15,9 @@
  * (reg 245), I2C2/fan registers 201..221 (device_robot_motor_i2c.c).  The
  * 20007 telemetry uses odd registers so it can never meet a parameter
  * register (160 + 2 * id).
+ * 20008: multi-edge speed estimate (sc_est, EST_* ids 32..34), running
+ * friction, ka, kV_hi, Kp schedule and CL_FLAGS (ids 35..45); reg 247 =
+ * edge intervals averaged in the last sample (lo L, hi R).
  *
  * Host byte -> setpoint (closed loop only):
  *   d = byte - 125 (-125..125),  v_sp [ERPM] = d * SP_SCALE / 10
@@ -69,6 +72,11 @@ static float    cl_u_slew = 0.0f;             /* U_SLEW (duty/s); the back-off m
 static volatile sc_oclog_t oc_log;            /* trip count, last-trip context, peaks */
 static uint32_t cl_samples = 0;               /* 10 ms samples since boot */
 static volatile uint16_t tel_oc_age = 0x7FFFu; /* reg 227, computed here: the ISR never reads a 32-bit count */
+/* 20008: speed estimate settings and reg 247 */
+static uint8_t  cl_est_edges = 0;
+static uint16_t cl_est_win = 0;               /* Timer5 ticks */
+static uint16_t cl_est_decay = 150;
+static volatile uint16_t tel_est_used = 0;
 
 /* telemetry, 16-bit so the reply ISR reads each value atomically */
 static volatile int16_t  tel_sp[2], tel_meas[2], tel_u[2], tel_i[2], tel_flip;
@@ -100,7 +108,20 @@ void closed_loop_apply_params(void)
     g->tach_fault_n = fwp_get(FWP_TACH_FAULT_MS) / 10u;
     g->ilim = fwp_get(i == CL_LEFT ? FWP_ILIM_L : FWP_ILIM_R);
     g->u_slew = (float)fwp_get(FWP_U_SLEW);   /* 20007 */
+    /* 20008 */
+    g->ks_run = fwp_get(i == CL_LEFT ? FWP_KS_RUN_L : FWP_KS_RUN_R) * 0.1f;
+    g->ks_run_rev = fwp_get(i == CL_LEFT ? FWP_KS_RUN_L_REV : FWP_KS_RUN_R_REV) * 0.1f;
+    g->v_break = (float)fwp_get(FWP_V_BREAK);
+    g->ka = fwp_get(FWP_KA) * 1.0e-6f;
+    g->kv_hi = fwp_get(FWP_KV_HI) * 1.0e-5f;
+    g->v_knee = (float)fwp_get(FWP_V_KNEE);
+    g->kp_lo = fwp_get(FWP_KP_LO) * 1.0e-4f;
+    g->v_sched = (float)fwp_get(FWP_V_SCHED);
+    g->flags = (uint8_t)fwp_get(FWP_CL_FLAGS);
   }
+  cl_est_edges = (uint8_t)fwp_get(FWP_EST_EDGES);
+  cl_est_win = (uint16_t)((uint32_t)fwp_get(FWP_EST_WIN_MS) * 125u / 2u);   /* 62.5 ticks per ms */
+  cl_est_decay = fwp_get(FWP_EST_DECAY);
   /* 20007: U_SLEW and the battery-trip back-off (protection ids 25..28) */
   cl_u_slew = (float)fwp_get(FWP_U_SLEW);
   sc_oc_config(&cl_oc, fwp_get(FWP_OC_HOLDOFF_MS), (float)fwp_get(FWP_OC_RAMP),
@@ -144,6 +165,8 @@ void handle_closed_loop_control(unsigned int OverCurrent)
   uint16_t now, dt, faults;
   uint8_t stop;
   uint8_t oc_hold;
+  sc_edges_t edges;             /* 20008 */
+  uint8_t used[2];
 
   now = IC_ticks16();
   if (cl_have_tick) {
@@ -171,12 +194,15 @@ void handle_closed_loop_control(unsigned int OverCurrent)
 
   for (i = 0; i < 2; i++) {
     /* sign convention of GetRPM()/regs 2,4: positive = forward = byte > 125 */
-    if (i == CL_LEFT) {
-      sign = MotorDirection(0) > 0 ? -1 : 1;
-      ts = sc_tach(IC_period(kIC01), IC_since_edge_t4(kIC01), sign, &v);
+    if (i == CL_LEFT) sign = MotorDirection(0) > 0 ? -1 : 1;
+    else sign = MotorDirection(1) > 0 ? 1 : -1;
+    used[i] = 0;
+    if (cl_est_edges) {          /* 20008 */
+      IC_edges(i == CL_LEFT ? kIC01 : kIC02, &edges);
+      ts = sc_est(&edges, IC_period(i == CL_LEFT ? kIC01 : kIC02), sign, cl_est_edges, cl_est_win,
+                  cl_est_decay, &v, &used[i]);
     } else {
-      sign = MotorDirection(1) > 0 ? 1 : -1;
-      ts = sc_tach(IC_period(kIC02), IC_since_edge_t4(kIC02), sign, &v);
+      ts = sc_tach(IC_period(i == CL_LEFT ? kIC01 : kIC02), IC_since_edge_t4(i == CL_LEFT ? kIC01 : kIC02), sign, &v);
     }
     cur = ControlCurrent[i];
     if (cur < 0) cur = 0;
@@ -212,6 +238,7 @@ void handle_closed_loop_control(unsigned int OverCurrent)
   if (cl_oc.state == SC_OC_LATCHED) faults |= CL_FAULT_OC_LATCH;   /* 20007 */
   tel_faults = faults;
   tel_sticky |= faults;
+  tel_est_used = (uint16_t)(((uint16_t)used[CL_RIGHT] << 8) | used[CL_LEFT]);   /* 20008 */
   tel_count = (tel_count + 1u) & 0x7FFFu;
   cl_fresh = 1;
 }
@@ -344,6 +371,7 @@ uint16_t closed_loop_register(uint8_t reg)
     case 243: return (uint16_t)(((uint16_t)(cl_oc.in_window > 127u ? 127u : cl_oc.in_window) << 8) | cl_oc.state);
     case 223: return oc_log.info;
     case 245: return CL_SPEED_TEL_SHIFT;
+    case 247: return tel_est_used;                     /* 20008 */
   }
   v = i2c2_register(reg, &handled);
   if (handled) return v;

@@ -53,6 +53,21 @@ enum {
   FWP_FAN_T_START,   /* degC: fan chip profile start (50 % duty) */
   FWP_FAN_T_FULL,    /* degC: fan chip profile 100 % duty */
   FWP_FAN_MOTION_MIN,/* fan duty (0..240) at least while the tracks move, 0 = off */
+  /* 20008: speed estimate and controller (tier 1); every one at 0 gives the 20007 controller */
+  FWP_EST_EDGES,     /* edge intervals averaged by the speed estimate, 0 = 20007 single period */
+  FWP_EST_WIN_MS,    /* ms: longest span the averaged intervals may cover */
+  FWP_EST_DECAY,     /* 1/100 mean periods without an edge before the estimate decays */
+  FWP_KS_RUN_L,      /* 0.1 duty: running friction, forward (0 = KS_L) */
+  FWP_KS_RUN_R,
+  FWP_KS_RUN_L_REV,  /* 0.1 duty: running friction, reverse (0 = KS_L_REV) */
+  FWP_KS_RUN_R_REV,
+  FWP_V_BREAK,       /* ERPM: below it the friction term blends to the break-away KS (0 = off) */
+  FWP_KA,            /* 1e-6 duty per ERPM/s of setpoint change */
+  FWP_KV_HI,         /* 1e-5 duty/ERPM added above V_KNEE (0 = off) */
+  FWP_V_KNEE,        /* ERPM */
+  FWP_KP_LO,         /* 1e-4 duty/ERPM at V_SCHED and below (0 = KP everywhere) */
+  FWP_V_SCHED,       /* ERPM */
+  FWP_CL_FLAGS,      /* bit 0 slew-aware integration, bit 1 start without P (and I until edges are due) */
   FWP_COUNT
 };
 
@@ -63,6 +78,10 @@ enum {
  * keep their ids, ids 23.. get defaults (reg 104 MIGRATED + DIRTY) */
 #define FWP_COUNT_V1_20004   23u
 #define FWP_LAYOUT_WORD_20004 ((FWP_LAYOUT_VERSION << 8) | FWP_COUNT_V1_20004)
+/* 20008: the 20007 table (32 values) is read the same way; ids 32.. get defaults */
+#define FWP_COUNT_V1_20007   32u
+#define FWP_LAYOUT_WORD_20007 ((FWP_LAYOUT_VERSION << 8) | FWP_COUNT_V1_20007)
+#define FWP_HAS_CL_PRECISION 1   /* 20008: ids 32..45 present */
 #define FWP_EE_BASE          255u   /* DEE bank 1; bank 0 holds the flipper offset */
 
 #define FWP_CMD_SELECT       241u
@@ -96,7 +115,7 @@ enum {
 #define FWP_S_SAVE_FAIL      0x0040u  /* last save failed            */
 #define FWP_S_EE_FAIL        0x0080u  /* 20005: DEE init/read error or unstable read at boot: defaults */
 #define FWP_S_GUARD          0x0100u  /* 20005: a live value was out of bounds and was reset to its default */
-#define FWP_S_MIGRATED       0x0200u  /* 20007: loaded from an older layout-1 table (fewer ids); new ids at defaults */
+#define FWP_S_MIGRATED       0x0200u  /* 20007: loaded from an older layout-1 table (fewer ids); new ids at defaults (20008: also from 0x0120) */
 #define FWP_S_FALLBACK       (FWP_S_CRC_FAIL | FWP_S_LAYOUT_FAIL | FWP_S_RANGE_FAIL | FWP_S_EE_FAIL | FWP_S_GUARD)
 
 /* reg 138 low byte: last save result */

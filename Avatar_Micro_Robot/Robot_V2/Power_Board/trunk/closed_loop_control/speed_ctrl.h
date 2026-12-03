@@ -2,6 +2,8 @@
  * speed_ctrl.h -- per-side drive speed controller (closed-loop mode v2, 20004)
  *
  *   u = kS(dir)*sign(v_sp) + kV*v_sp + Kp*e + I,   e = v_sp - v_meas (same sample)
+ *   20008: kS blends from the break-away value (standstill) to the running
+ *   value; + kV_hi above v_knee; + ka * d|v_sp|/dt; Kp scheduled at creep.
  *
  * Units:
  *   speed  ERPM  = 1250000 / tach period [16 us ticks], i.e. 2 x regs 2/4.
@@ -25,6 +27,7 @@
 #define SC_TACH_OK_TO_CLEAR  10u      /* good samples needed to leave FF-only */
 #define SC_ILIM_STEP_DOWN    20.0f    /* duty per sample while over the limit */
 #define SC_ILIM_STEP_UP      10.0f    /* duty per sample while under it */
+#define SC_ACC_MAX           32000.0f /* 20008: |d sp/dt| used by the ka term, ERPM/s (the slew maximum) */
 
 /* sc_tach() results */
 #define SC_TACH_NONE  0   /* no edge pair within the stale timeout (speed 0) */
@@ -84,7 +87,21 @@ typedef struct {
   uint16_t tach_fault_n;  /* samples */
   uint16_t ilim;       /* motor current limit, ADC counts, 0 = off */
   float u_slew;        /* 20007: |effort| rise limit, duty/s above kS, 0 = off */
+  /* 20008 (all 0 = the 20007 controller) */
+  float ks_run;        /* duty, running friction forward (0 = use ks) */
+  float ks_run_rev;    /* duty, running friction reverse (0 = use ks_rev) */
+  float v_break;       /* ERPM: below it the friction term blends from ks_run to ks */
+  float kv_hi;         /* duty per ERPM added above v_knee */
+  float v_knee;        /* ERPM */
+  float ka;            /* duty per ERPM/s of setpoint change */
+  float kp_lo;         /* duty per ERPM at v_sched and below (0 = kp at every speed) */
+  float v_sched;       /* ERPM: kp_lo at and below it, kp from 2 * v_sched up */
+  uint8_t flags;       /* SC_FL_* */
 } sc_gains_t;
+
+/* 20008 sc_gains_t.flags (parameter CL_FLAGS) */
+#define SC_FL_AW_SLEW  0x01  /* integrate against the rise limit unless ff + I alone reaches it */
+#define SC_FL_START    0x02  /* no P while the tach has no reading; no I until two edges are overdue */
 
 typedef struct {
   float sp;        /* setpoint after slew, ERPM */
@@ -96,7 +113,38 @@ typedef struct {
   uint16_t fb_ok;  /* consecutive samples with tach while in FF-only */
   uint8_t faults;  /* SC_F_* of the last sample */
   uint8_t latched; /* SC_F_TACH persists across samples */
+  float sp_prev;   /* 20008: |sp| of the previous sample, for the ka term */
+  uint16_t noread; /* 20008: samples driven without a speed reading (SC_FL_START) */
+  float base;      /* 20008: ff + I of the last sample (SC_FL_AW_SLEW) */
 } sc_side_t;
+
+/* 20008: tach edge ring for the multi-edge speed estimate.  The IC ISR
+ * pushes the capture time (Timer5, 16 us ticks) of every edge it accepts
+ * as a period and resets the ring whenever it reports no period (first
+ * edge after stale, direction change and its 5-edge filter).  The main
+ * loop takes a copy (IC_edges) with interrupts held off. */
+#define SC_RING_N      8u
+typedef struct {
+  uint16_t ts[SC_RING_N];   /* capture times, ts[head] newest */
+  uint8_t  head;
+  uint8_t  n;               /* valid entries, 0..SC_RING_N */
+} sc_ring_t;
+
+typedef struct {
+  uint16_t ts[SC_RING_N];   /* newest first */
+  uint8_t  n;
+  uint16_t now;             /* Timer5 when the copy was taken */
+} sc_edges_t;
+
+void    sc_ring_push(volatile sc_ring_t *r, uint16_t capture);
+void    sc_ring_reset(volatile sc_ring_t *r);
+void    sc_ring_copy(const volatile sc_ring_t *r, sc_edges_t *e);   /* caller holds interrupts off */
+/* period as IC_period(); max_edges 1..SC_RING_N-1; win in Timer5 ticks;
+ * decay in 1/100: the estimate is bounded by decay/100 edges per "time
+ * since the newest edge" once that time exceeds decay/100 mean periods.
+ * Returns SC_TACH_*; *used = edges averaged. */
+uint8_t sc_est(const sc_edges_t *e, uint16_t period, int8_t sign, uint8_t max_edges,
+               uint16_t win, uint16_t decay, float *erpm, uint8_t *used);
 
 void  sc_reset(sc_side_t *s, const sc_gains_t *g);
 uint8_t sc_tach(uint16_t period, uint32_t since_edge_t4, int8_t sign, float *erpm);

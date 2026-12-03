@@ -10,6 +10,7 @@ File: InputCapture.c
 #include <stdbool.h>      // for 'bool' boolean data type
 #include "stdhdr.h"
 #include "p24FJ256GB106.h"
+#include "../speed_ctrl.h"   // 20008: edge ring for the multi-edge speed estimate
 
 #define NO                    0
 #define YES                   (!NO)
@@ -60,6 +61,8 @@ static volatile uint32_t time = 0;  // running number of timer3 ticks
 // "elapsed_times[i] = 0" which raced with the main loop's 32-bit
 // read-modify-write "elapsed_times[i] += delta" (spurious zero-speed blips).
 static volatile uint8_t edge_seen[MAX_NUM_IC_PINS] = {0};
+// 20008: capture times of the edges accepted as periods (drive tachs only)
+static volatile sc_ring_t edge_ring[2];
 
 /*---------------------------Test Harness-------------------------------------*/
 #ifdef TEST_INPUT_CAPTURE
@@ -111,18 +114,20 @@ void IC1_ISR(void) {
     // F4: after a stale timeout (65534) last_value is from an old edge (Timer5
     // wraps every ~1.05 s), so this interval is meaningless: report 65535 (also
     // 0 RPM in GetRPM) for this edge and measure from the next one.
-    if(periods[0] == UINT_MAX - 1) periods[0] = UINT_MAX;  // still 0 RPM; next edge measures
-    else periods[0] = newvalue;
+    if(periods[0] == UINT_MAX - 1) { periods[0] = UINT_MAX; sc_ring_reset(&edge_ring[0]); sc_ring_push(&edge_ring[0], current_value); }  // 20008: ring restarts here  // still 0 RPM; next edge measures
+    else { periods[0] = newvalue; sc_ring_push(&edge_ring[0], current_value); }  // 20008
     last_value = current_value;
     
   }
   else if(recentMotorDirReading != measuredMotorDirection[0]){
     protectionTimeout = STALL_PROTECTION_CYCLES;
     periods[0]= UINT_MAX;
+    sc_ring_reset(&edge_ring[0]);   // 20008
   }
   else{
     protectionTimeout--;
     periods[0]= UINT_MAX;
+    sc_ring_reset(&edge_ring[0]);   // 20008
   }
   measuredMotorDirection[0] = recentMotorDirReading;
 }
@@ -148,17 +153,19 @@ void IC2_ISR(void) {
 
     if (newvalue==0) newvalue = UINT_MAX;
     // F4: first edge after a stale timeout: interval unknown, keep "stopped"
-    if(periods[1] == UINT_MAX - 1) periods[1] = UINT_MAX;  // still 0 RPM; next edge measures
-    else periods[1] = newvalue;
+    if(periods[1] == UINT_MAX - 1) { periods[1] = UINT_MAX; sc_ring_reset(&edge_ring[1]); sc_ring_push(&edge_ring[1], current_value); }  // 20008: ring restarts here  // still 0 RPM; next edge measures
+    else { periods[1] = newvalue; sc_ring_push(&edge_ring[1], current_value); }  // 20008
     last_value = current_value;
   }
   else if(recentMotorDirReading != measuredMotorDirection[1]){
     protectionTimeout = STALL_PROTECTION_CYCLES;
     periods[1] = UINT_MAX;
+    sc_ring_reset(&edge_ring[1]);   // 20008
   }
   else{
     protectionTimeout--;
     periods[1] = UINT_MAX;
+    sc_ring_reset(&edge_ring[1]);   // 20008
   }
   measuredMotorDirection[1] = recentMotorDirReading;
 }
@@ -321,6 +328,17 @@ void IC_SetTimeout(const kICModule module, const uint16_t timeout) {
 // sees edge_seen[]). Main loop only.
 uint32_t IC_since_edge_t4(const kICModule module) {
   return elapsed_times[module];
+}
+
+// 20008: copy of the edge ring of a drive tach (kIC01/kIC02) and Timer5 now,
+// taken with interrupts held off so the copy and "now" belong together.
+// Main loop only. A channel without a ring reports no edges.
+void IC_edges(const kICModule module, sc_edges_t *e) {
+  if (module > kIC02) { e->n = 0; e->now = TMR5; return; }
+  __builtin_disi(0x3FFF);
+  sc_ring_copy(&edge_ring[module], e);
+  e->now = TMR5;
+  DISICNT = 0;                     // interrupts back on
 }
 
 int MotorDirection(int Channel){
