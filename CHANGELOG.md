@@ -10,12 +10,154 @@ the firmware's own code with gcc.
 
 ## [Unreleased]
 
-The next build (2.0.9) is in progress.
+The next build is 2.0.9; its draft entry follows. Its source is not in this repository yet.
 
 ### Added
 - Reproducible Docker build (`build.sh`), release table (`release/builds.txt`), host tests and CI on this branch.
 - README with the source layout, build, flashing, protocol, changing the firmware safely and troubleshooting;
   design notes in `docs/`.
+
+## 2.0.9 (unreleased, draft) (BuildNO 20009)
+
+Draft. Not released, not in `release/builds.txt`, and details may still change before the release. Compared with
+2.0.8-rc2.
+
+**What an integrator notices with the defaults** (`CL_FLAGS` 3): the parameter layout is 0x0130 (two new ids), the
+`TACH_FAULT_U` default is 400, start-up runs a longer and checked fan burst, the fan stays quiet while driving a cool
+robot, the open-loop flipper stops before it reverses, and there are new diagnostic registers. The speed controller
+and the speed reading are those of 2.0.8 until `CL_FLAGS` bits 2/3 are set. Every new protection (thermal derate,
+battery soft limit, low-voltage derate) is **off** by default. No new capability bits: detect 2.0.9 by BuildNO ≥ 20009
+and layout 0x0130.
+
+### Control: low-speed stick-slip and stalls (`CL_FLAGS` bits 2 and 3, off by default)
+- **Problem.** Slow turns in place on the ground (the open item of 2.0.8): on concrete at 0.06 m/s per side, the
+  loaded side that runs in reverse read zero speed 45–83 % of the time while it was moving, the controller pushed
+  through the false zeros and the track lurched, and a side could stick at the start of a turn or mid-turn for up to
+  about 4 s. The other three side/direction combinations were smooth. The zeros came from the direction filter:
+  a loaded motor that turns slowly rocks back and forth by a step in the gearbox backlash, the motor driver reports
+  each back step as a direction change, and every change blanked the speed for 5 edges.
+- **Net-step rule (bit 3).** A back step is no longer a reversal: the edges that return to the travel direction
+  cancel it, and only real progress gives a speed interval, measured from the last progress edge. A reversal is
+  believed after 2 net steps when the command asks for the new direction, 3 with no command and 6 against the command.
+  After a reversal the next 3 progress edges only set the reference, because the first steps after a reversal run
+  through the gearbox lash faster than the track moves.
+- **Speed plausibility (bit 3).** A reading above 3 × max(setpoint, last accepted reading) + about 0.11 m/s is held at
+  the last accepted reading for at most 4 samples (40 ms); after that it is believed (for example a robot pushed by
+  hand).
+- **Start-reading cap (bit 3).** For commands from 0.04 m/s up to 0.3 m/s, after a start or a reversal a reading in
+  the commanded direction is capped at 1.4 × the setpoint for the first 15 readings, then the cap widens by 0.05 ×
+  per reading and is gone after 47 readings (about 0.5 s). It caps, it does not hold: the controller still sees a
+  side that is faster than the setpoint. It removed occasional first readings of about twice the setpoint at the
+  start of a slow turn.
+- **Stick-slip handling (bit 2).** Through a short blank of the speed reading while edges still arrive, the last good
+  reading is held (up to 0.25 s). A side that is truly stuck, or whose reading stays below 50 % of the setpoint
+  without rising for 0.1 s (0.5 s at the start of a command), gets a break-away kick: the integral rises at
+  1500 duty/s instead of a few tens of duty/s. The kick may pass the `U_SLEW` rise limit only up to 250 duty and
+  never exceeds `TACH_FAULT_U`; at the first sign of progress it keeps half of what it added. Below 0.04 m/s the
+  kick rises in proportion to the setpoint and no floor holds the effort after it, so the surge after a break-away is
+  smaller. Only for setpoints up to 0.3 m/s, once the setpoint has finished slewing.
+- **Tach-fault guard (bit 2).** With bit 2 the guard counts only a real absence of tach edges (a filter blank is not
+  one), and a latched side is retried up to 3 times (after 1 s without edges each), never above `TACH_FAULT_U`, before
+  it stays on feedforward only.
+- **`TACH_FAULT_U` default 150 → 400.** At 150, a loaded side that needed about 170 duty to break free latched
+  feedforward-only on the ground. A table saved on a board keeps its stored value, and a host that writes its own
+  value at start overrides the new default.
+- With `CL_FLAGS` 3 none of this is active and the controller and speed reading behave as in 2.0.8 (host-test check).
+
+### Fan
+- **Cold-start burst.** After a battery plug-in the start-up fan burst was not heard; after a reset it was. The fan
+  controller is now set up with bounded, acknowledged writes that are read back and retried: the board clears the
+  bus, waits up to 1 s for the chip to answer, then runs the burst. The burst is about 4.9 s (2.4 s in 2.0.8), which
+  adds about 2.5 s to every start. If the chip never answers, start-up continues without waiting for the burst.
+- **Late burst.** On some robots the fan's 12 V supply comes up well after the board starts, so even the longer burst
+  is silent at a cold start. After a power-on or brown-out start (not after a reset) the board runs the fan at full
+  duty once more, from 12 s to 18 s after the main loop starts. It goes through the normal fan floor, so it never
+  delays start-up, never lowers the duty a hot board needs, and a host fan command still works.
+- **Fan tach.** The fan controller's tach input is read about every 0.25 s. If the tach shows rotation once, a fan that
+  then stays stopped at 50 % duty or more for 10 s is reported as not spinning. On boards where the tach never reads
+  (no tach signal), it is reported as unavailable and no alarm is raised. During the start-up burst a working tach
+  that shows the fan not yet turning extends the burst by up to about 9.8 s.
+- **Motion floor only when warm.** The 50 % fan floor while the tracks move (`FAN_MOTION_MIN`) now applies only from
+  `FAN_T_START` − 5 °C (35 °C with the defaults), off again 2 °C below, and always when no temperature is valid. A
+  cool robot no longer runs the fan while driving. The host floor (cmd 20) is not gated.
+
+### Protection
+- **I2C2 robustness.** The bus is now also cleared after 4 failed transactions in a row and after a collision at a
+  START; a START is issued only with both lines high; the clear waits for a slave that stretches the clock. Every
+  start-up I2C wait on both buses is bounded (a bus held low at start-up could hang the boot until a watchdog
+  reset). SMBus input levels on I2C2 and I2C3. Battery A is read with a repeated START (SMBus Read Word) and falls
+  back to STOP + START by itself after 8 failures. New counters and bus state in registers 101–107.
+- **Battery name read at start-up** is bounded, retried with a bus clear between rounds, and recorded (register 109:
+  the power-bus path taken and the read status per bus; registers 111–129: the bytes read). A long first start with a
+  recognised pack is the deliberate pulsed power-bus bring-up, not a failed read; the record shows which it was.
+- **Thermal derate (`CL_FLAGS` bit 4, off).** Drive effort capped from 60 °C (1000) down to 500 at 70 °C on the
+  hotter fan-controller input, 750 when no temperature has been valid for 10 s; the cap moves at most 100 duty/s.
+  Thresholds are placeholders, not component ratings.
+- **Battery soft limit (`CL_FLAGS` bit 5, off; `BAT_ILIM_PCT`, id 47).** When a pack's current reaches
+  `BAT_ILIM_PCT` % (default 80 %) of the trip level, the drive effort cap folds down (to a floor of 150) until the
+  current falls, so a hard spin is held below the trip instead of tripping. It can only lower the effort; the trip
+  level and the trip itself are unchanged.
+- **Low-voltage derate (`CL_FLAGS` bit 8, off).** Drive effort capped from 13.2 V per section (1000) down to 400 at
+  12.4 V, on the lower valid section voltage filtered over about 1 s; register 112 bit 9 is also set while it limits.
+  **The thresholds are placeholders** until the pack's discharge limits are confirmed; do not enable it by default.
+- The three caps and `U_MAX` combine as a minimum. They apply to the closed loop (so the integrator sees them) and to
+  every open-loop drive PWM write. The flipper is not derated. See [docs/effort-limits.md](docs/effort-limits.md).
+- **Battery trip counter documented and traced.** The trip counter counts every millisecond in which a pack is at or
+  over the trip level and resets only once a pack is at or below 2/3 of it, so separate spikes during a hard spin add
+  up to a trip. Earlier documentation called this "10 consecutive ms". The rule is unchanged (a consecutive rule would
+  trip later); register 145 shows the count.
+- **Overcurrent test hook.** cmd 236 / val 0x3C (3 identical frames, motors neutral) unlocks the hook for 60 s (RAM
+  only); then cmd 235 / val 0xC3 (3 identical frames, motors may run) injects one battery trip through the normal trip
+  path, so the back-off and latch can be tested on a jack. An injected trip has neither pack bit set in register 223.
+  Status in register 147. Never used in normal driving.
+- **Motor driver fault outputs** (FF1/FF2 of both drive motors) are monitored only (registers 135/137); they do not
+  stop a motor yet.
+
+### Flipper
+- **Reversal goes to 0 first.** In open loop the flipper ramped down through 0 at the ramp rate on a reversal, so from
+  half duty it kept pushing the old way for about 2 s (the reversal overrun). It now goes to duty 0 at once and ramps
+  up in the new direction; register 155 counts these reversals. The ramp is parameter `FLIP_RAMP` (id 46, default
+  248 duty/s, the rate of 2.0.8).
+
+### Control: other opt-in changes
+- **Voltage-compensated feedforward (`CL_FLAGS` bit 6, off).** The feedforward is scaled by 931 / (pack voltage in
+  counts, about 16.05 V per section), filtered over about 1 s and clamped to 0.90–1.25, so a part-charged pack gets
+  the same speed response. In the host model this removed most of the extra low-battery step error.
+- **Loop on Timer4 time (`CL_FLAGS` bit 7, off).** The controller pass takes about 1 ms with both sides driving, so
+  the 10 ms loop loses a Timer1 tick and runs at 87–91 Hz. Bit 7 schedules it on Timer4 time at a true 100 Hz. Off
+  by default because the gains were tuned on the slower loop. Register 157 shows the samples per second.
+
+### Registers and parameters
+- **Parameter layout 0x012E → 0x0130:** id 46 `FLIP_RAMP`, id 47 `BAT_ILIM_PCT` (readback registers 252/254).
+  `CL_FLAGS` range 0–3 → 0–511 (bits 2–8 above; default still 3). A saved 2.0.8 table loads with its values kept and
+  ids 46–47 at their defaults (LOADED | DIRTY | MIGRATED); save once to store the new layout. The 2.0.8 rule that turns
+  a stored KP of 150 into 250 now applies only to tables older than 2.0.8. Registers 252/254 are the last even
+  registers, so a further parameter will need a different readback.
+- New odd registers 101–159 (I2C2 health, start-up battery record, effort caps, motor driver fault pins, soft limit,
+  trip counter, test hook, voltage scale, tach interval probe, flipper reversals, loop rate, fan tach) and 249–255
+  (direction changes, kicks, fan start-up status). Register 247 bits 3–7 / 11–15 count plausibility rejections;
+  register 221 bit 7 shows the motion floor held off; register 112 bit 9 is also set while the low-voltage derate
+  limits. See [docs/registers.md](docs/registers.md).
+- The unused `PID.c` and `Filters.c` modules were removed (dead code; no instruction of the remaining functions
+  changed), which keeps the image inside the small code model's call range as it grows.
+
+### Verified
+- Host tests on the firmware's own code: speed reading and controller on a ground model with gear backlash, rocking,
+  stick-slip, creep stalls and very low setpoints; the fan start-up and I2C engine on the bus model; every effort cap;
+  the test hook through the real battery check; parameter migration with a save cut at every word. With `CL_FLAGS` 3
+  the controller output matches 2.0.8 sample for sample.
+- Test robot: development images of this build were run on the jack and on concrete (turns in place at 0.1–0.7 rad/s,
+  repeated starts, the fan at cold start and after a reset). **The final source has not yet run on a robot.**
+
+### Open
+- After a real stall at 0.04–0.1 m/s the break-away can still read about 1.8 × the setpoint for about 0.3 s: the surge
+  is the friction drop at break-away, and every firmware variant that cut it made the track stall again.
+- Below about 0.04 m/s per side (slow turns in place under about 0.13 rad/s) a loaded track cannot run steadily at the
+  setpoint on concrete; it still stick-slips, with smaller lurches than before.
+- The low-voltage and thermal thresholds are placeholders; the decoding of the motor driver fault outputs is not
+  confirmed; the fan tach does not read on every board.
+- The 1 ms software timers (including the comms watchdog) run about 10 % slow while both sides drive in closed loop,
+  as in 2.0.8.
 
 ## [2.0.8-rc2] - 2026-11-23 (BuildNO 20008)
 

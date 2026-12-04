@@ -3,9 +3,20 @@
 ## The trip (unchanged since 1.0.x)
 
 The board measures the current of each battery pack (registers 42/44, about 34 ADC counts per amp according to the
-code comments). When a pack is at or above `BAT_OC_TRIP` (default 512 counts) for more than 10 consecutive
-milliseconds, the board switches the H-bridges off. They are released 100 ms after the current falls. The trip level
-can only be lowered (`BAT_OC_TRIP`, range 200–512).
+code comments). The 1 kHz battery check compares each pack's 4-sample mean with `BAT_OC_TRIP` (default 512 counts).
+The board switches the H-bridges off when a counter passes 10, i.e. at the 11th counted millisecond. They are released
+100 ms after the current falls. The trip level can only be lowered (`BAT_OC_TRIP`, range 200–512).
+
+The counter is **not** "10 consecutive milliseconds", as earlier versions of this page said. In every build:
+
+- it counts +1 in every millisecond in which a pack is at or over the level;
+- it resets to 0 only in a millisecond in which both packs are under the level and one of them is at or below 2/3 of
+  it (341 counts for 512);
+- otherwise it holds.
+
+So during a hard spin, while both packs stay above 2/3 of the level, separate short spikes over the level add up until
+the 11th trips. The rule is kept as it is: a consecutive rule would trip later and loosen the protection. From 2.0.9
+(draft) register 145 shows the count (hi = now, lo = highest since the last read).
 
 ## What went wrong before 2.0.7
 
@@ -42,3 +53,28 @@ Registers 223–243 record the trips: count since boot, time since the last trip
 drive mode, the pack currents and the drive efforts at the trip, the back-off state, and the peak pack currents since
 the last read (reading clears them, so a host polls at a fixed rate and keeps the maximum). See
 [registers.md](registers.md#i2c2-fan-and-battery-overcurrent-since-207).
+
+## 2.0.9 (draft)
+
+### Battery soft limit
+
+`CL_FLAGS` bit 5 (off by default) folds the drive effort cap down while a pack is at or above `BAT_ILIM_PCT` % of
+`BAT_OC_TRIP` (default 80 % of 512 = 410 counts), so a sustained hard spin is held below the trip instead of tripping.
+It only lowers the effort; the trip, `BAT_OC_TRIP` and the back-off are unchanged, and a sudden spike within the
+trip's few milliseconds can still trip. Details in [effort-limits.md](effort-limits.md).
+
+### Test hook (cmds 236 / 235)
+
+No jack test reaches the trip level, so the back-off and latch could only be tested in the model. 2.0.9 adds a hook
+that triggers a real trip on request:
+
+1. **Unlock:** 3 identical consecutive frames `cmd 236, val 0x3C` with `L = R = F = 125`. The hook stays unlocked for
+   60 s, in RAM only (a reset locks it).
+2. **Inject:** 3 identical consecutive frames `cmd 235, val 0xC3` while unlocked. The motor bytes may be anything, so
+   the trip can happen while driving. The next 1 kHz battery check then trips through the normal path: the bridges go
+   off, the trip is logged (registers 223–237), and the 100 ms recovery and the back-off and latch run exactly as
+   after a real trip.
+
+Each injection needs a different frame before the next one. A pending injection is dropped when the unlock expires.
+An injected trip shows in register 223 with neither pack bit (8/9) set, because the currents were under the level.
+Register 147 shows the hook state. A driver never sends these commands in normal operation.

@@ -8,12 +8,15 @@
    pulsed sequence (the battery packs pre-charge the bus); the timing depends on the detected battery. After a
    software, watchdog or trap reset (since 2.0.6) the bus is switched on directly, about 0.25 s after the reset.
 2. **Fan start-up** (`FANCtrlIni`): a short full-speed burst, then the fan controller's automatic temperature profile
-   (50 % at 40 °C, 100 % at 50 °C).
+   (50 % at 40 °C, 100 % at 50 °C). 2.0.9 (draft) waits up to 1 s for the fan controller, checks every write and runs
+   a burst of about 4.9 s instead of 2.4 s, so a start takes about 2.5 s longer; see
+   [fan-and-i2c2.md](fan-and-i2c2.md#fan-start-up).
 3. **Flipper offset** read from data EEPROM, **parameter table** loaded (`fwp_load`), controller initialised.
 4. **Main loop.** On its first pass register 154 becomes 0x00FF (ready).
 
 A cold start of 2.0.6 and later takes about 17 s to ready in simulation (with an unrecognised battery name, the
-longest bus bring-up); a warm reset about 2.4 s.
+longest bus bring-up); a warm reset about 2.4 s. From 2.0.9 (draft) register 109 records which bring-up a start took
+and whether the battery name read worked (registers 111–129 hold the bytes read).
 
 ## The init gate (2.0.6)
 

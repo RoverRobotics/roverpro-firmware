@@ -176,6 +176,8 @@ board -> host   FD  reg  hi  lo  cs            cs = 255 - (reg + hi + lo) % 255,
 | 10 | reg | read register `reg`; the board answers with a reply frame |
 | 20 | 0..240 | fan floor for 10 s (2.0.7+); 0 releases |
 | 230 | – | reset the board (armed: 3 identical frames, motors 125) |
+| 235 | 0xC3 | 2.0.9 draft, bench only: inject one battery trip while the test hook is unlocked (3 identical frames) |
+| 236 | 0x3C | 2.0.9 draft, bench only: unlock the battery-trip test hook for 60 s (armed) |
 | 240 | 0 / 1 | open loop / firmware closed loop (armed) |
 | 241, 242, 243 | id, hi, lo | write a parameter (three consecutive frames, motors 125) |
 | 244 | 0xA5 | save parameters to data EEPROM (armed) |
@@ -231,6 +233,7 @@ switches the bridges off (with the back-off described in [docs/battery-overcurre
 | 2.0.3 – 2.0.6 | 20003 – 20006 | Driver with the capability handshake (registers 1, 40, 84) |
 | 2.0.7 | 20007 | As above, plus parameter layout 0x0120 and speed telemetry scale (register 245) |
 | 2.0.8 | 20008 | As above, plus parameter layout 0x012E (ids 32–45) |
+| 2.0.9 (unreleased, draft) | 20009 | As above, plus parameter layout 0x0130 (ids 46–47), `CL_FLAGS` 0–511 and the registers listed in [docs/registers.md](docs/registers.md) (no new capability bit: detect by BuildNO) |
 
 The driver update for 2.0.3 and later is being prepared in the Rover Robotics ROS 2 driver
 ([roverrobotics_ros2](https://github.com/RoverRobotics/roverrobotics_ros2)). Until it is released, robots on the
@@ -259,6 +262,7 @@ published driver should stay on 1.0.9/2.0.0. The handshake a driver should use i
 - [docs/startup-and-reset.md](docs/startup-and-reset.md): start-up sequence, the "parameters read 0" investigation, init gate
 - [docs/battery-overcurrent.md](docs/battery-overcurrent.md): trip, back-off, latch, logging
 - [docs/fan-and-i2c2.md](docs/fan-and-i2c2.md): fan controller, I2C2 job engine
+- [docs/effort-limits.md](docs/effort-limits.md): thermal, battery and low-voltage effort caps (2.0.9 draft)
 - [docs/build.md](docs/build.md): how the reproducible build was established
 
 ## License

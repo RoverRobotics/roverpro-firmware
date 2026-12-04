@@ -45,4 +45,73 @@ The fan controller's own automatic profile stays in charge: start-up programs 50
 
 Registers 215–221 show the duty, both temperatures and the fan state; registers 20/22 are the two temperatures.
 
-The start-up burst is 2.4 s in 2.0.7 and later.
+The start-up burst is 2.4 s in 2.0.7 and 2.0.8 (about 4.9 s in 2.0.9, below).
+
+## 2.0.9 (draft)
+
+### I2C2 robustness
+
+- **More causes for a bus clear.** 2.0.8 cleared the bus only after a step timeout. 2.0.9 also clears it after 4
+  failed transactions in a row (any job; any success resets the run, so an absent battery A alone never causes a
+  clear) and after a collision at a START or repeated START.
+- **START only with both lines high.** A line held low ends in the 25 ms step timeout and a clear; register 103 bit 10
+  latches that a START was held off.
+- **The clear** waits (bounded, about 2 ms) for SCL before each of its 9 clocks, so a slave that stretches the clock is
+  not clocked over, and reports whether SDA or SCL was still low afterwards (register 103 bits 2/3).
+- **Start-up waits are bounded** on I2C2 and I2C3: the bus is cleared first, every wait has a limit, and no unbounded
+  library call is left on a start-up path. A bus held low at start-up could otherwise hang the boot until a watchdog
+  reset.
+- **SMBus input levels** on I2C2 and I2C3. The bus clock stays at about 61 kHz.
+- **Battery A** is read with a repeated START, as the SMBus Read Word protocol and the battery B read do. After 8
+  failures in a row the engine switches to STOP + START (the 2.0.7 method) and back the same way, so whichever the
+  gauge accepts wins (register 103 bit 8 and bits 11–14).
+- **Fan controller lost:** register 103 bit 9 after 5 s without a successful fan-controller transaction. The chip keeps
+  its own automatic profile without the bus, unless a floor had put it in manual mode.
+- **Totals:** bus clears (101), errors (105) and timeouts (107), 15 bit, next to the per-job counts of 205–213.
+
+### Battery name at start-up
+
+After a power-on the board reads each pack's SBS DeviceName to pick the power-bus bring-up (a pulsed bring-up that
+limits the inrush; its length depends on the pack type). 2.0.9 reads it with bounded transactions, clears a bus
+whose read failed before the next round, and records the result: register 109 (path taken, which bus matched, rounds,
+last status per bus) and registers 111–129 (the bytes read). A long first start with a recognised pack is the
+deliberate pulsed bring-up; with an unrecognised pack it is the longer hybrid one. The record tells them apart.
+
+### Fan start-up
+
+- **Set-up.** The bus is cleared, the board waits up to 1 s for the fan controller to answer (polling every 20 ms),
+  resets it, then writes manual mode and full duty. Every write is acknowledged, read back and retried up to 5 times
+  with a bus clear between tries. After the burst the automatic profile of 2.0.8 is written and read back the same
+  way. Register 255 records each step, the retries and the wait.
+- **Burst** about 4.9 s (2.4 s in 2.0.8). If the chip never answers, the board does not wait for the burst; the job
+  engine re-asserts the automatic mode at run time.
+- **Why:** after a battery plug-in the burst was not heard, after a reset it was. 2.0.8 wrote the chip 20 ms after the
+  power bus came on, without checking the acknowledgement.
+- **Late burst.** On some robots the fan's 12 V supply is made on another board and comes up well after the power
+  board starts, so the burst above can be silent at a cold start. After a power-on or brown-out start only, the main
+  loop raises the fan floor to full duty from 12 s to 18 s after its first pass. It uses the normal floor path (the
+  maximum with a host floor and the profile), never blocks start-up, and the chip returns to automatic afterwards.
+  Register 255 bit 11 shows that it ran.
+
+### Fan tach
+
+The fan controller's tach register is read in the fan-duty slot of the job engine (duty and tach alternate, each about
+every 0.25 s). The value is the count of a 1.95 kHz clock between tach pulses: higher is slower, 0xFF stopped, 0x00 not
+measuring. Register 159:
+
+- **rotation seen** once a valid value (1–0xF0) has been read;
+- **not spinning** when, after rotation was seen once, the duty is at least 50 % and the tach reads 0xFF for 10 s;
+- **unavailable** when the tach reads 0xFF for 3 s at a duty of at least 50 % and rotation was never seen. A fan
+  without a tach signal and a dead fan look the same, so no alarm is raised; a valid reading re-arms the monitor.
+
+During the start-up burst a working tach that shows the fan not yet turning extends the burst by up to about 9.8 s,
+until rotation is seen. If the tach is unavailable the burst ends at its minimum. On the test robot the tach did not
+read (unavailable).
+
+### Motion floor only when warm
+
+The 2.0.7 motion floor (`FAN_MOTION_MIN`, 50 %) ran the fan whenever the tracks moved, although the chip's own profile
+starts at 40 °C and a robot driving at room temperature settled below that. In 2.0.9 it applies from
+`FAN_T_START` − 5 °C (35 °C with the default) on the hotter valid input, is held off again 2 °C below that, and always
+applies when no temperature is valid. Register 221 bit 6 = floor applied, bit 7 = tracks moving but floor held off.
+The host floor (cmd 20) is not gated.

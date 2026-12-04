@@ -112,4 +112,78 @@ rc1 and passes on rc2. On the jack rc2 showed no spikes.
 Turning in place slowly on the ground (about 0.06 m/s per side) makes a track rock back and forth on the spot. The
 direction filter then blanks the speed for 5 edges after every rock, so the reading drops to 0, the controller adds
 effort and the turn runs fast or jerky. A side can also stick at the start of such a turn. Turns of 0.6 rad/s or more
-are not affected. This is being addressed in the next build.
+are not affected. 2.0.9 addresses this with `CL_FLAGS` bits 2 and 3 (below).
+
+## Low speed on the ground (2.0.9 draft, `CL_FLAGS` bits 2 and 3)
+
+Both bits are off by default; with them clear, 2.0.9 reads speed and controls exactly as 2.0.8. The values below are
+compile-time constants of the 2.0.9 draft.
+
+### What happens on the ground
+
+The motor driver gives a tach edge for every hall transition and a direction (DIRO) for that transition. A loaded
+motor that turns slowly rocks in the gearbox backlash: it steps back one hall state and forward again, a fraction of a
+millisecond apart, on top of its regular progress edges. To the 2.0.8 capture ISR each back step is a direction
+change, and each one blanks the speed for 5 edges. On concrete at 0.06 m/s per side the side running loaded in
+reverse read 0 most of the time while it moved; the controller pushed through the blanks and the track lurched or
+stuck. On the jack the same side rocks rarely, which is why the jack tests of 2.0.8 did not show it.
+
+### Bit 3: net-step rule, plausibility, start cap
+
+- **Net steps (capture ISR).** An edge against the measured direction is a step back and gives no interval. The next
+  edges in the measured direction first cancel those steps, also without an interval. Only an edge that is real
+  progress gives an interval, measured from the last progress edge, so an interval that spans a rock counts one net
+  step and the average speed stays right.
+- **Reversal.** Believed after 2 net steps back when the setpoint asks for the new direction, 3 with no setpoint and 6
+  when the setpoint still asks for the old one (the main loop tells the ISR which direction the setpoint wants). The
+  ring then restarts, and the next 3 progress edges only set the reference: the first steps after a reversal take up
+  the gearbox lash and run faster than the track. The first interval therefore comes from about the same edge as with
+  the 2.0.8 filter.
+- **Plausibility.** A reading above 3 × max(|setpoint|, |last accepted reading|) + 1500 ERPM (about 0.11 m/s) is
+  replaced by the last accepted reading, for at most 4 samples in a row; then it is accepted (a real jump, for example
+  a push by hand). Rejections are counted in register 247.
+- **Start cap.** For a command from 0.04 m/s up to 0.3 m/s (563–4225 ERPM), after a start from 0 or a sign change, an
+  OK reading in the commanded direction is limited to 1.4 × |setpoint| for the first 15 OK readings, then the limit
+  grows by 0.05 × |setpoint| per reading and is gone from the 47th (3.0 ×). It caps and does not hold, so P still
+  sees a side that is faster than the setpoint. It is not used below 0.04 m/s, where the first reading comes late and
+  a cap would hide real start surges.
+- Registers 249/251 count back steps (lo) and cancelled steps (hi) per side.
+
+### Bit 2: stick-slip handling
+
+- **Reading hold.** With no reading but an edge within 3 expected edge intervals (at least 30 ms), the last OK reading
+  is used for up to 0.25 s, bounded by the 1/t decay. Registers 120/122 show the held value.
+- **Stuck rule.** No reading and no edge in that window: the integral rises at 1500 duty/s from just below the learned
+  break-away effort. When edges return, the break-away effort is learned (per direction, kept until power-off) and,
+  for 15 samples, P and I may not take the effort below the learned running level.
+- **Slow stall and creep.** With the rocking cancelled, a stopped side reads a small decaying speed instead of 0, and
+  a creeping side a flat one, so the stuck rule alone would not fire. A reading below 50 % of the setpoint with no net
+  rise of more than 5 % of the setpoint over 0.1 s (0.5 s before the side first reached 50 % in this command) is a
+  stall. Then the integral rises at 1500 duty/s; it may pass the `U_SLEW` rise limit only below 250 duty and never
+  exceeds `TACH_FAULT_U`. At the first rise of the reading it keeps half of what it added and pauses; a reading at
+  50 % ends the stall, at 60 % it ends the kick even without a rise, and a side still below 50 % after 50 ms is
+  kicked on. Only for setpoints up to 0.3 m/s whose slew has finished.
+- **Very low setpoints.** Below 0.04 m/s (command and setpoint) both kicks rise at 1500 × |setpoint| / 563 duty/s and a
+  slow-stall kick that ends sets no floor, so P can cut the surge after a break-away at once. At these speeds a
+  loaded track on concrete has no stable running point (its friction falls faster with speed than the speed term
+  rises), so it still stick-slips, with smaller lurches.
+- **Tach-fault guard.** Counts only a real absence of edges at an effort at or above `TACH_FAULT_U`, and releases a
+  latched side up to 3 times (each after 1 s without edges, integral reset) before it stays on feedforward only. An OK
+  reading ends the episode.
+- Kicks are counted in register 253.
+
+### Model and robot results
+
+On a ground model with backlash, rocking and stick-slip fitted to test-robot data, bits 2 and 3 took the false zero
+readings at 0.06–0.2 m/s from 12–54 % to 0 and the mean true speed at 0.06 m/s from 1.37 × to 1.0 × the setpoint;
+stalls at 0.06–0.1 m/s fell from up to about 2 s to under 0.45 s. Development images of 2.0.9 were run on a test robot
+on concrete; the final source has not yet run on a robot.
+
+### Known limitations (2.0.9 draft)
+
+- After a real stall at 0.04–0.1 m/s the break-away still reads about 1.8 × the setpoint for about 0.3 s. It is the
+  friction drop at break-away; every variant that bled the kick off faster made the track stall again in the model.
+- Below 0.04 m/s per side a loaded track keeps stick-slipping (see above).
+- The rocking and the gearbox lash are inferred from the edge pattern, the speed readings and the robot's yaw rate;
+  the telemetry rate is too low to show single edges. Registers 151/153 (tach interval probe) show the last edge
+  intervals for a closer look.
