@@ -16,7 +16,7 @@ The counter is **not** "10 consecutive milliseconds", as earlier versions of thi
 
 So during a hard spin, while both packs stay above 2/3 of the level, separate short spikes over the level add up until
 the 11th trips. The rule is kept as it is: a consecutive rule would trip later and loosen the protection. From 2.0.9
-(draft) register 145 shows the count (hi = now, lo = highest since the last read).
+register 145 shows the count (hi = now, lo = highest since the last read).
 
 ## What went wrong before 2.0.7
 
@@ -54,7 +54,7 @@ drive mode, the pack currents and the drive efforts at the trip, the back-off st
 the last read (reading clears them, so a host polls at a fixed rate and keeps the maximum). See
 [registers.md](registers.md#i2c2-fan-and-battery-overcurrent-since-207).
 
-## 2.0.9 (draft)
+## 2.0.9
 
 ### Battery soft limit
 

@@ -10,26 +10,24 @@ the firmware's own code with gcc.
 
 ## [Unreleased]
 
-The next build is 2.0.9; its draft entry follows. Its source is not in this repository yet.
-
 ### Added
 - Reproducible Docker build (`build.sh`), release table (`release/builds.txt`), host tests and CI on this branch.
 - README with the source layout, build, flashing, protocol, changing the firmware safely and troubleshooting;
   design notes in `docs/`.
 
-## 2.0.9 (unreleased, draft) (BuildNO 20009)
+## [2.0.9] - 2026-12-07 (BuildNO 20009)
 
-Draft. Not released, not in `release/builds.txt`, and details may still change before the release. Compared with
-2.0.8-rc2.
+Compared with 2.0.8-rc2. Source hash `0abbf2e6`, md5 `93527f4bc6c87ca2cd999647c1b7922c`.
 
-**What an integrator notices with the defaults** (`CL_FLAGS` 3): the parameter layout is 0x0130 (two new ids), the
-`TACH_FAULT_U` default is 400, start-up runs a longer and checked fan burst, the fan stays quiet while driving a cool
-robot, the open-loop flipper stops before it reverses, and there are new diagnostic registers. The speed controller
-and the speed reading are those of 2.0.8 until `CL_FLAGS` bits 2/3 are set. Every new protection (thermal derate,
-battery soft limit, low-voltage derate) is **off** by default. No new capability bits: detect 2.0.9 by BuildNO ≥ 20009
-and layout 0x0130.
+**What an integrator notices with the defaults:** `CL_FLAGS` defaults to 15 (3 before), so the low-speed stick-slip
+handling and the net-step speed reading below are on in firmware closed loop; a table saved by 2.0.8 is migrated to
+match (see Registers and parameters). The parameter layout is 0x0130 (two new ids), the `TACH_FAULT_U` default is
+400, start-up runs a longer and checked fan burst, the fan stays quiet while driving a cool robot, the open-loop
+flipper stops before it reverses, the serial link rejects more, and there are new diagnostic registers. Every new
+protection (thermal derate, battery soft limit, low-voltage derate) is **off** by default. No new capability bits:
+detect 2.0.9 by BuildNO ≥ 20009 and layout 0x0130.
 
-### Control: low-speed stick-slip and stalls (`CL_FLAGS` bits 2 and 3, off by default)
+### Control: low-speed stick-slip and stalls (`CL_FLAGS` bits 2 and 3, on by default)
 - **Problem.** Slow turns in place on the ground (the open item of 2.0.8): on concrete at 0.06 m/s per side, the
   loaded side that runs in reverse read zero speed 45–83 % of the time while it was moving, the controller pushed
   through the false zeros and the track lurched, and a side could stick at the start of a turn or mid-turn for up to
@@ -62,7 +60,21 @@ and layout 0x0130.
 - **`TACH_FAULT_U` default 150 → 400.** At 150, a loaded side that needed about 170 duty to break free latched
   feedforward-only on the ground. A table saved on a board keeps its stored value, and a host that writes its own
   value at start overrides the new default.
-- With `CL_FLAGS` 3 none of this is active and the controller and speed reading behave as in 2.0.8 (host-test check).
+- **Phantom reading (bit 3).** A side that only rocks no longer keeps its last reading alive: the stale timeout also
+  runs on the time since the last progress edge.
+- **Held and blocked tracks (bit 2).** A stuck or blocked track keeps being pushed: no rule gives up to feedforward
+  only because a track does not travel; the only such path is the tach-fault guard (a real absence of edges at
+  `TACH_FAULT_U` or more, as a dead sensor gives). Register 161 reports, per side, a track that does not progress
+  under high effort (telemetry only).
+- **Releases (bit 2).** After a slow-stall kick, and after 0.2 s of pushing without progress, a reading far above the
+  setpoint (3 × / 4 × the setpoint or the setpoint + 0.2 / 0.3 m/s; 6 × / 8 × below 0.04 m/s), seen on 2 samples
+  in a row, drops the integral back and caps the effort, so a track that is let go does not run away. During the
+  start of a command (until it runs steadily after its first progress) these rules do not act, because a heavy track
+  breaking away from rest must not be cut. Below 0.04 m/s what a kick adds is capped at 250 duty (or the learned
+  break-away + 150). In the model a track held or blocked for 1–5 s ran above 1.2 × the setpoint for about 0.2 s after
+  the release (before: 2–3 s, peaks up to about 22 ×).
+- **All `CL_FLAGS`:** a positive integral unwinds to 0 while the output sits at its floor (a large overspeed); 2.0.8
+  froze it there. With `CL_FLAGS` 3 everything else in this section is off and the speed reading is that of 2.0.8.
 
 ### Fan
 - **Cold-start burst.** After a battery plug-in the start-up fan burst was not heard; after a reset it was. The fan
@@ -74,9 +86,9 @@ and layout 0x0130.
   duty once more, from 12 s to 18 s after the main loop starts. It goes through the normal fan floor, so it never
   delays start-up, never lowers the duty a hot board needs, and a host fan command still works.
 - **Fan tach.** The fan controller's tach input is read about every 0.25 s. If the tach shows rotation once, a fan that
-  then stays stopped at 50 % duty or more for 10 s is reported as not spinning. On boards where the tach never reads
-  (no tach signal), it is reported as unavailable and no alarm is raised. During the start-up burst a working tach
-  that shows the fan not yet turning extends the burst by up to about 9.8 s.
+  then stays stopped at 50 % duty or more for 10 s can be reported as not spinning, but that alarm is off in the
+  release build: on a test robot the tach did not tell a turning fan from a stopped one. On boards where the tach
+  never reads (no tach signal), it is reported as unavailable. The start-up burst is never extended on the tach.
 - **Motion floor only when warm.** The 50 % fan floor while the tracks move (`FAN_MOTION_MIN`) now applies only from
   `FAN_T_START` − 5 °C (35 °C with the defaults), off again 2 °C below, and always when no temperature is valid. A
   cool robot no longer runs the fan while driving. The host floor (cmd 20) is not gated.
@@ -129,8 +141,12 @@ and layout 0x0130.
 
 ### Registers and parameters
 - **Parameter layout 0x012E → 0x0130:** id 46 `FLIP_RAMP`, id 47 `BAT_ILIM_PCT` (readback registers 252/254).
-  `CL_FLAGS` range 0–3 → 0–511 (bits 2–8 above; default still 3). A saved 2.0.8 table loads with its values kept and
-  ids 46–47 at their defaults (LOADED | DIRTY | MIGRATED); save once to store the new layout. The 2.0.8 rule that turns
+  `CL_FLAGS` range 0–3 → 0–511 (bits 2–8 above), default 3 → 15. A saved 2.0.8 table loads with its values kept and
+  ids 46–47 at their defaults (LOADED | DIRTY | MIGRATED); save once to store the new layout. **`CL_FLAGS` on upgrade:**
+  a 2.0.8 table can only hold bits 0 and 1, so bits 2 and 3 take the new default (on) and the stored bits 0/1 are kept:
+  3 (the 2.0.8 default) becomes 15, 0 → 12, 1 → 13, 2 → 14. A value saved in layout 0x0130 is kept as it is, so to
+  run 2.0.9 with the 2.0.8 rules write `CL_FLAGS` 3 and save. A host that writes `CL_FLAGS` at start overrides all of
+  this. The 2.0.8 rule that turns
   a stored KP of 150 into 250 now applies only to tables older than 2.0.8. Registers 252/254 are the last even
   registers, so a further parameter will need a different readback.
 - New odd registers 101–159 (I2C2 health, start-up battery record, effort caps, motor driver fault pins, soft limit,
@@ -141,19 +157,31 @@ and layout 0x0130.
 - The unused `PID.c` and `Filters.c` modules were removed (dead code; no instruction of the remaining functions
   changed), which keeps the image inside the small code model's call range as it grows.
 
+### Serial link
+- **Every reject path disarms.** A bad frame, an inter-byte timeout, a framing/parity error byte, an overrun flush
+  and a byte between frames that is not a frame start now all disarm the 3-frame commands and cancel a 241/242/243
+  parameter write. Before, only a bad frame did, so a 240 could still fire, or two parameter writes could splice,
+  across a lost frame. Register 96 counts one reject per incident (a run of stray bytes), not one per byte.
+- **USB OUT packets** are parsed within the buffers and the received length (the parser walked to a terminator
+  whatever the host had sent). USB is not used on the Rover Pro serial build.
+
 ### Verified
 - Host tests on the firmware's own code: speed reading and controller on a ground model with gear backlash, rocking,
-  stick-slip, creep stalls and very low setpoints; the fan start-up and I2C engine on the bus model; every effort cap;
-  the test hook through the real battery check; parameter migration with a save cut at every word. With `CL_FLAGS` 3
-  the controller output matches 2.0.8 sample for sample.
+  stick-slip, creep stalls, very low setpoints, heavy starts, held, blocked and released tracks; the fan start-up and
+  I2C engine on the bus model; every effort cap; the test hook through the real battery check; the serial reject
+  paths and the USB parser; parameter migration (including the `CL_FLAGS` upgrade rule) with a save cut at every
+  word. Fuzzing of the speed controller and of the serial parser found no violation.
 - Test robot: development images of this build were run on the jack and on concrete (turns in place at 0.1–0.7 rad/s,
-  repeated starts, the fan at cold start and after a reset). **The final source has not yet run on a robot.**
+  repeated starts, the fan at cold start and after a reset).
 
 ### Open
 - After a real stall at 0.04–0.1 m/s the break-away can still read about 1.8 × the setpoint for about 0.3 s: the surge
   is the friction drop at break-away, and every firmware variant that cut it made the track stall again.
 - Below about 0.04 m/s per side (slow turns in place under about 0.13 rad/s) a loaded track cannot run steadily at the
   setpoint on concrete; it still stick-slips, with smaller lurches than before.
+- A track held by hand from the start of a command and then let go can still run above the setpoint for up to about
+  3 s (as without the release rules): during the start of a command the firmware cannot tell a hand's give from a
+  heavy track's partial slip, and cutting a heavy start makes it stall again.
 - The low-voltage and thermal thresholds are placeholders; the decoding of the motor driver fault outputs is not
   confirmed; the fan tach does not read on every board.
 - The 1 ms software timers (including the comms watchdog) run about 10 % slow while both sides drive in closed loop,
@@ -312,7 +340,8 @@ Superseded by rc2, which has the same BuildNO; tell them apart by the source has
 timeout into about 5 s), the flipper angle wrap and dead-zone fix from 2.0.0, and BuildNO 20002. The other 2.0.0
 changes are not in this line. Rebuilds byte-identical to the shipped hex (`./build.sh repro`).
 
-[Unreleased]: https://github.com/RoverRobotics/roverpro-firmware/compare/v2.0.8-rc2...release/2.1
+[Unreleased]: https://github.com/RoverRobotics/roverpro-firmware/compare/v2.0.9...release/2.1
+[2.0.9]: https://github.com/RoverRobotics/roverpro-firmware/releases/tag/v2.0.9
 [2.0.8-rc2]: https://github.com/RoverRobotics/roverpro-firmware/releases/tag/v2.0.8-rc2
 [2.0.8-rc1]: https://github.com/RoverRobotics/roverpro-firmware/releases/tag/v2.0.8-rc1
 [2.0.7]: https://github.com/RoverRobotics/roverpro-firmware/releases/tag/v2.0.7

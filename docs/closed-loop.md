@@ -114,10 +114,11 @@ direction filter then blanks the speed for 5 edges after every rock, so the read
 effort and the turn runs fast or jerky. A side can also stick at the start of such a turn. Turns of 0.6 rad/s or more
 are not affected. 2.0.9 addresses this with `CL_FLAGS` bits 2 and 3 (below).
 
-## Low speed on the ground (2.0.9 draft, `CL_FLAGS` bits 2 and 3)
+## Low speed on the ground (2.0.9, `CL_FLAGS` bits 2 and 3)
 
-Both bits are off by default; with them clear, 2.0.9 reads speed and controls exactly as 2.0.8. The values below are
-compile-time constants of the 2.0.9 draft.
+Both bits are on by default in 2.0.9 (`CL_FLAGS` 15; for a table saved by 2.0.8 see
+[parameters.md](parameters.md#cl_flags)). With them clear, 2.0.9 reads speed as 2.0.8, and the controller differs only
+in that a positive integral unwinds while the output sits at its floor. The values below are compile-time constants.
 
 ### What happens on the ground
 
@@ -147,6 +148,8 @@ stuck. On the jack the same side rocks rarely, which is why the jack tests of 2.
   grows by 0.05 × |setpoint| per reading and is gone from the 47th (3.0 ×). It caps and does not hold, so P still
   sees a side that is faster than the setpoint. It is not used below 0.04 m/s, where the first reading comes late and
   a cap would hide real start surges.
+- **A side that only rocks reads 0.** Rock edges do not count as progress, so the stale timeout (250 ms) also runs on
+  the time since the last progress edge; the next progress edge then only restarts the interval.
 - Registers 249/251 count back steps (lo) and cancelled steps (hi) per side.
 
 ### Bit 2: stick-slip handling
@@ -172,14 +175,48 @@ stuck. On the jack the same side rocks rarely, which is why the jack tests of 2.
   reading ends the episode.
 - Kicks are counted in register 253.
 
+### Held and blocked tracks, releases (bit 2)
+
+- **A stuck or blocked track keeps being pushed.** No rule gives up to feedforward only because a track does not
+  travel; the only path to feedforward only is the tach-fault guard above, which needs a real absence of edges at
+  `TACH_FAULT_U` or more (a dead sensor looks like that). While a kick runs, feedforward + integral stays at or below
+  `TACH_FAULT_U`, so that is what a held track is pushed with (P on top); a load that needs more needs the parameter
+  raised.
+- **No-progress report (register 161).** The firmware counts a net hall position per side (a rocking rotor nets 0).
+  An effort at or above max(150, feedforward + the learned running level + 75) for 0.5 s while the position has not
+  advanced 4 steps (about 6 mm of track) in the commanded direction sets a flag and counts an episode. Telemetry
+  only: it never changes the effort.
+- **Overspeed rule after a kick.** For 0.5 s after a slow-stall kick (0.04 m/s and above), a reading above
+  o1 = min(3 × |setpoint|, |setpoint| + 0.2 m/s) on 2 samples in a row drops the integral to its value before the kick
+  and caps the effort at feedforward + that value; above o2 = min(4 × |setpoint|, |setpoint| + 0.3 m/s) the cap is
+  feedforward. Below 0.04 m/s the same rule uses 6 × and 8 × the setpoint. It acts only on a track that already moves
+  well above the setpoint, which is what a released track does.
+- **Release after a push without progress.** After 0.2 s at the report level without progress, the same rule is armed
+  for 0.5 s, from o2 only, back to the integral at the last progress. With `CL_FLAGS` bit 2 only.
+- **Start phase.** From the start of a command (or a reversal) until 1 s after its first progress, and then until the
+  side runs steadily (0.3 s within 25 % of the setpoint) or has pushed 0.4 s at the report level without progress, the
+  two rules above do not act (0.04 m/s and above): a heavy track that breaks away from rest surges, and cutting that
+  surge made it stall again in the model. A push from the start of the command that holds the kick at its bound
+  (feedforward + integral at `TACH_FAULT_U`, or at `U_MAX` / the current limit if lower) for 70 ms counts as a held track, and the rules stay on.
+- **Kick ceiling below 0.04 m/s.** While edges still arrive, what a kick adds stops at 250 duty, or at the learned
+  break-away + 150 if lower. Above 0.04 m/s there is no ceiling besides `TACH_FAULT_U` (with one, heavy rocking
+  break-aways stopped 2–3 × longer in the model).
+- During a kick and for 0.5 s after it, the plausibility hold does not act, and a reading above max(o1, 1.9 ×
+  |setpoint|) passes the start cap, so P and the overspeed rule see a release. A held reading counts as progress only
+  when the net position has advanced; a back step alone no longer ends a kick. A slow-stall kick ends when the command
+  leaves the 0.3 m/s band.
+- In the model, a track held by hand or blocked for 1–5 s and then let go runs above 1.2 × the setpoint for about
+  0.2 s (peak up to about 7 ×); without these rules it ran there for 2–3 s (peak up to about 22 ×). A hand that holds a
+  track from the start of a command and lets go can still give a longer surge (up to about 3 s), as without the rules.
+
 ### Model and robot results
 
 On a ground model with backlash, rocking and stick-slip fitted to test-robot data, bits 2 and 3 took the false zero
 readings at 0.06–0.2 m/s from 12–54 % to 0 and the mean true speed at 0.06 m/s from 1.37 × to 1.0 × the setpoint;
 stalls at 0.06–0.1 m/s fell from up to about 2 s to under 0.45 s. Development images of 2.0.9 were run on a test robot
-on concrete; the final source has not yet run on a robot.
+on the jack and on concrete.
 
-### Known limitations (2.0.9 draft)
+### Known limitations (2.0.9)
 
 - After a real stall at 0.04–0.1 m/s the break-away still reads about 1.8 × the setpoint for about 0.3 s. It is the
   friction drop at break-away; every variant that bled the kick off faster made the track stall again in the model.

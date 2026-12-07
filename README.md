@@ -5,7 +5,7 @@ motors and the flipper motor, measures their speed and current, switches the pow
 talks to the batteries and the fan controller over I2C/SMBus, and takes commands from the robot computer over a serial
 link.
 
-This branch, `release/2.1`, carries the 2.0.x line of the power-board firmware (builds 20002 to 20008) with its full
+This branch, `release/2.1`, carries the 2.0.x line of the power-board firmware (builds 20002 to 20009) with its full
 history, a reproducible build, host tests and CI. Older code (1.0.x, 2.0.0 and the other boards of the original Avatar
 robot) is kept as it was.
 
@@ -34,13 +34,14 @@ Hex files are attached to the GitHub releases of this repository, not committed.
 its BuildNO, source hash and md5, and every line of [release/builds.txt](release/builds.txt) can be rebuilt
 byte-for-byte from its commit (`./build.sh verify-all`, also run by CI).
 
-Each version has a tag (`v2.0.2` … `v2.0.8-rc2`) on the commit that holds exactly its source. The 2.0.x history
+Each version has a tag (`v2.0.2` … `v2.0.9`) on the commit that holds exactly its source. The 2.0.x history
 was merged into `release/2.1` as one commit (#36), so the per-build commits, with what changed and why in each
 message, are read through the tags: `git log v2.0.8-rc2`, `git show v2.0.5`, `git diff v2.0.6 v2.0.7`.
 
 | Version | BuildNO | Summary |
 |---|---|---|
-| 2.0.8-rc2 | 20008 | Speed estimate start-up fix. **Recommended 2.0.x build.** |
+| 2.0.9 | 20009 | Low-speed stick-slip handling (on by default), fan start-up, I2C robustness, effort caps (opt-in). **Recommended 2.0.x build.** |
+| 2.0.8-rc2 | 20008 | Speed estimate start-up fix |
 | 2.0.8-rc1 | 20008 | Closed-loop precision (multi-edge speed estimate, feedforward terms). Superseded by rc2. |
 | 2.0.7 | 20007 | I2C2 jobs (fan, temperatures, battery A), fan floor, battery-overcurrent back-off, time-based ramp |
 | 2.0.6 | 20006 | Init gate (reg 154), fast reset, flipper offset as a parameter |
@@ -49,7 +50,7 @@ message, are read through the tags: `git log v2.0.8-rc2`, `git show v2.0.5`, `gi
 | 2.0.3 | 20003 | Serial link hardening, tach fixes, identity registers |
 | 2.0.2 | 20002 | Shipped baseline (1.0.9 + build fixes + flipper fix) |
 
-What changed in each build, and why, is in [CHANGELOG.md](CHANGELOG.md). The next build is in progress.
+What changed in each build, and why, is in [CHANGELOG.md](CHANGELOG.md).
 
 A board reports what it runs: register 40 = BuildNO, registers 72/74 = version, 76/78 = source hash, 80/82 = build
 date. Match the source hash with the release manifest to know exactly which source a board runs.
@@ -131,10 +132,11 @@ Notes:
   MPLAB IDE) reports BuildNO 29999 and sets the "uncontrolled build" flag in register 92.
 - **Reserved BuildNOs.** 10009, 20001 and every BuildNO already released are refused by the build, so a new build
   needs a new version number.
-- **The release hexes were rebuilt from this repository.** The images first flashed on test robots during development
-  had the same machine code, but comments in the source that named internal paths were rewritten for this
-  repository, so their source hashes (registers 76/78) differ from the published releases. Each release note lists
-  both.
+- **The release hexes were rebuilt from this repository.** For 2.0.3 to 2.0.8 the images first flashed on test
+  robots during development had the same machine code, but comments in the source that named internal paths were
+  rewritten for this repository, so their source hashes (registers 76/78) differ from the published releases. Each
+  release note lists both. From 2.0.9 the comments are rewritten before the release build, so the published image is
+  the release image; development images of 2.0.9 also reported BuildNO 20009, with other source hashes.
 
 ## Flashing
 
@@ -176,8 +178,8 @@ board -> host   FD  reg  hi  lo  cs            cs = 255 - (reg + hi + lo) % 255,
 | 10 | reg | read register `reg`; the board answers with a reply frame |
 | 20 | 0..240 | fan floor for 10 s (2.0.7+); 0 releases |
 | 230 | – | reset the board (armed: 3 identical frames, motors 125) |
-| 235 | 0xC3 | 2.0.9 draft, bench only: inject one battery trip while the test hook is unlocked (3 identical frames) |
-| 236 | 0x3C | 2.0.9 draft, bench only: unlock the battery-trip test hook for 60 s (armed) |
+| 235 | 0xC3 | 2.0.9, bench only: inject one battery trip while the test hook is unlocked (3 identical frames) |
+| 236 | 0x3C | 2.0.9, bench only: unlock the battery-trip test hook for 60 s (armed) |
 | 240 | 0 / 1 | open loop / firmware closed loop (armed) |
 | 241, 242, 243 | id, hi, lo | write a parameter (three consecutive frames, motors 125) |
 | 244 | 0xA5 | save parameters to data EEPROM (armed) |
@@ -234,7 +236,7 @@ switches the bridges off (with the back-off described in [docs/battery-overcurre
 | 2.0.3 – 2.0.6 | 20003 – 20006 | Driver with the capability handshake (registers 1, 40, 84) |
 | 2.0.7 | 20007 | As above, plus parameter layout 0x0120 and speed telemetry scale (register 245) |
 | 2.0.8 | 20008 | As above, plus parameter layout 0x012E (ids 32–45) |
-| 2.0.9 (unreleased, draft) | 20009 | As above, plus parameter layout 0x0130 (ids 46–47), `CL_FLAGS` 0–511 and the registers listed in [docs/registers.md](docs/registers.md) (no new capability bit: detect by BuildNO) |
+| 2.0.9 | 20009 | As above, plus parameter layout 0x0130 (ids 46–47), `CL_FLAGS` 0–511 (default 15) and the registers listed in [docs/registers.md](docs/registers.md) (no new capability bit: detect by BuildNO) |
 
 The driver update for 2.0.3 and later is being prepared in the Rover Robotics ROS 2 driver
 ([roverrobotics_ros2](https://github.com/RoverRobotics/roverrobotics_ros2)). Until it is released, robots on the
@@ -259,11 +261,11 @@ published driver should stay on 1.0.9/2.0.0. The handshake a driver should use i
 - [CHANGELOG.md](CHANGELOG.md): every build, the problems found, the evidence and the fix
 - [docs/registers.md](docs/registers.md): register map and firmware identification
 - [docs/parameters.md](docs/parameters.md): parameter table, write/save protocol, storage
-- [docs/closed-loop.md](docs/closed-loop.md): speed controller, speed estimate, the 2.0.8 start-up fix
+- [docs/closed-loop.md](docs/closed-loop.md): speed controller, speed estimate, the 2.0.8 start-up fix, 2.0.9 low-speed handling
 - [docs/startup-and-reset.md](docs/startup-and-reset.md): start-up sequence, the "parameters read 0" investigation, init gate
 - [docs/battery-overcurrent.md](docs/battery-overcurrent.md): trip, back-off, latch, logging
 - [docs/fan-and-i2c2.md](docs/fan-and-i2c2.md): fan controller, I2C2 job engine
-- [docs/effort-limits.md](docs/effort-limits.md): thermal, battery and low-voltage effort caps (2.0.9 draft)
+- [docs/effort-limits.md](docs/effort-limits.md): thermal, battery and low-voltage effort caps (2.0.9)
 - [docs/build.md](docs/build.md): how the reproducible build was established
 
 ## License

@@ -47,7 +47,7 @@ Registers 215–221 show the duty, both temperatures and the fan state; register
 
 The start-up burst is 2.4 s in 2.0.7 and 2.0.8 (about 4.9 s in 2.0.9, below).
 
-## 2.0.9 (draft)
+## 2.0.9
 
 ### I2C2 robustness
 
@@ -100,13 +100,17 @@ every 0.25 s). The value is the count of a 1.95 kHz clock between tach pulses: h
 measuring. Register 159:
 
 - **rotation seen** once a valid value (1–0xF0) has been read;
-- **not spinning** when, after rotation was seen once, the duty is at least 50 % and the tach reads 0xFF for 10 s;
+- **not spinning** when, after rotation was seen once, the duty is at least 50 % and the tach reads 0xFF for 10 s.
+  This alarm (bit 13) is off in the release build: on a test robot the tach read 0xFF and then a constant value while
+  the fan was heard following the duty, so the reading does not tell a turning fan from a stopped one there. A build
+  with `-DBH_FAN_STALL_ALARM=1` raises it; the raw tach and the other bits are always reported;
 - **unavailable** when the tach reads 0xFF for 3 s at a duty of at least 50 % and rotation was never seen. A fan
   without a tach signal and a dead fan look the same, so no alarm is raised; a valid reading re-arms the monitor.
 
-During the start-up burst a working tach that shows the fan not yet turning extends the burst by up to about 9.8 s,
-until rotation is seen. If the tach is unavailable the burst ends at its minimum. On the test robot the tach did not
-read (unavailable).
+The start-up burst is never extended on the tach: it runs for about 4.9 s whatever the tach reads. The tach is
+watched during the burst for information only (register 255 bit 7, register 159 bits 8–11). Development images
+extended the burst by up to about 9.8 s while the tach read stopped; a tach that alternates between stopped and a
+valid value then always cost the full extension.
 
 ### Motion floor only when warm
 

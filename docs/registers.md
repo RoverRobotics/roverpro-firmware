@@ -2,7 +2,7 @@
 
 The host reads a register with a frame whose cmd is 10 and val is the register number (see the
 [serial protocol](../README.md#serial-protocol)). The board answers `FD reg hi lo cs`; the value is the big-endian
-16-bit word `(hi << 8) | lo`. This page describes 2.0.8 and the **2.0.9 draft** (BuildNO 20009, unreleased; marked
+16-bit word `(hi << 8) | lo`. This page describes 2.0.8 and 2.0.9 (BuildNO 20009; marked
 "2.0.9" below); the "since" column gives the first build with the register. A register or bit marked 2.0.9 answers
 0x8000 (or reads 0) on 2.0.8 and earlier.
 
@@ -63,7 +63,7 @@ Older builds alias unknown registers, so register 84 alone cannot be trusted. A 
 | 90 | protocol version (1) |
 | 92 | build flags: bit 0 dirty tree, bit 1 source hash is a content hash, bit 2 uncontrolled build (BuildNO 29999) |
 | 94 | UART errors (overrun, framing, parity) since boot |
-| 96 | rejected frames (checksum, byte > 250, all-zero frame, inter-byte timeout) since boot |
+| 96 | rejected frames (checksum, byte > 250, all-zero frame, inter-byte timeout) since boot. 2.0.9: also bytes between frames that are not a frame start, counted once per incident (a run of such bytes, or the rest of a frame already counted) |
 | 98 | flipper calibration result: 0 none, 1 stored, 2 refused (angle invalid), 3 flash write error |
 
 **Capability bits, register 84:** 0 unknown registers answer 0x8000 · 1 rejects bytes > 250 · 2 rejects the all-zero
@@ -122,10 +122,10 @@ All of these are odd registers, so they never collide with a parameter readback.
 | 245 | shift of the speed registers 116–122 (2: value = ERPM / 4) |
 | 247 | intervals averaged by the speed estimate in the last sample: lo = left, hi = right (2.0.8). 2.0.9: the count is bits 0–2 of each byte; bits 3–7 of each byte = speed plausibility rejections since boot (5 bit, wraps; `CL_FLAGS` bit 3 only) |
 
-### Added in 2.0.9 (draft)
+### Added in 2.0.9
 
-All odd, so they never collide with a parameter readback; bit 15 is never set. On 2.0.8 and earlier each of them
-answers 0x8000. Counters marked "15 bit" wrap at 0x7FFF; "sat" means the field saturates.
+All odd, so they never collide with a parameter readback; bit 15 is never set except in register 161, which never
+reads 0x8000. On 2.0.8 and earlier each of them answers 0x8000. Counters marked "15 bit" wrap at 0x7FFF; "sat" means the field saturates.
 
 **I2C2 health and the start-up battery record**
 
@@ -161,7 +161,8 @@ answers 0x8000. Counters marked "15 bit" wrap at 0x7FFF; "sat" means the field s
 | 151 / 153 | tach interval probe L / R: one of the last up to 7 edge intervals per read; bits 12–14 index (0 = newest), bits 0–11 interval in 16 µs ticks (sat 4095 = 65 ms); 0x7FFF = fewer than 2 edges. After the last interval of a snapshot the next 10 ms loop takes a new one |
 | 155 | open-loop flipper reversals sent to duty 0 first (15 bit) |
 | 157 | lo byte: controller samples in the last ~1 s (100 = no lost ticks; 87–91 with both tracks driving unless `CL_FLAGS` bit 7). Bits 8–13: fan controller register 0x1C bits 0–5, read once after the start-up burst (meaning not confirmed); bit 14: that read was acknowledged |
-| 159 | fan tach: bits 0–7 last tach value (0 = none yet or not measuring, 0xFF = stopped; a lower value is a faster fan), 8–11 seconds from the start of the start-up burst to the first rotation (15 = not seen), 12 rotation seen since start-up, 13 fan not spinning (duty ≥ 50 %, tach stopped for 10 s, after rotation was once seen), 14 tach unavailable (no rotation ever seen at high duty; no alarm is raised) |
+| 159 | fan tach: bits 0–7 last tach value (0 = none yet or not measuring, 0xFF = stopped; a lower value is a faster fan), 8–11 seconds from the start of the start-up burst to the first rotation (15 = not seen), 12 rotation seen since start-up, 13 fan not spinning (duty ≥ 50 %, tach stopped for 10 s, after rotation was once seen; only in a build with `BH_FAN_STALL_ALARM`=1, off in the release because the tach does not read reliably on every board), 14 tach unavailable (no rotation ever seen at high duty; no alarm is raised) |
+| 161 | no-progress report, telemetry only (the controller keeps pushing): bits 0–6 left episodes since start-up (sat 127), bit 7 left side not progressing under high effort now; bits 8–14 / 15 the same for the right side. An episode: the effort at or above max(150, feedforward + the learned running level + 75 duty) for at least 0.5 s while the net hall position has not advanced 4 steps (about 6 mm of track) in the commanded direction (longer below about 0.02 m/s) |
 
 **Direction filter, kicks, fan start-up**
 

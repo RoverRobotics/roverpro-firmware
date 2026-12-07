@@ -1,6 +1,6 @@
-# Drive effort limits (2.0.9 draft)
+# Drive effort limits (2.0.9)
 
-2.0.9 (BuildNO 20009, unreleased) adds three caps on the drive effort. Each is switched by a `CL_FLAGS` bit and is
+2.0.9 (BuildNO 20009) adds three caps on the drive effort. Each is switched by a `CL_FLAGS` bit and is
 **off by default**; 2.0.8 and earlier have none of them. With a bit clear its cap is 1000 and nothing changes.
 
 | `CL_FLAGS` bit | Cap | Input | Register |
