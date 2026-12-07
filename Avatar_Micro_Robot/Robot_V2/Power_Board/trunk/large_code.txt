@@ -1,0 +1,10 @@
+# Source files compiled with -mlarge-code (CALL instead of RCALL). build.sh reads this list.
+# The linker places these small objects near the top of the image, out of RCALL range of the
+# library code (the plib I2C functions, the SA1x library, the float helpers) they call.
+main.c
+stdfunctions.c
+SA_Comm.c
+drive_aux.c
+SA_API.c
+sha256.c
+SA_Func.c

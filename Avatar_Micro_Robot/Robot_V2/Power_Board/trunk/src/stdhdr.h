@@ -27,7 +27,7 @@
 
 // PROTOTYPES FOR PROJECT stdfunction.h
 
-extern void block_ms(unsigned int ms);
+extern void block_ms(unsigned int ms) __attribute__((far));   // 20009: CALL (linked near the top; RCALL range, build.sh)
 unsigned char readI2C1_Reg(unsigned char add, unsigned char reg);
 unsigned char readI2C2_Reg(unsigned char add, unsigned char reg);
 unsigned char readI2C3_Reg(unsigned char add, unsigned char reg);

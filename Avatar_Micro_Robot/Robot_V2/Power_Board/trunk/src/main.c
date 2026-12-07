@@ -160,6 +160,7 @@ static void InitializeSystem(void)
 void ProcessIO(void)
 {
 	uint16_t n = 0;
+	uint16_t out_len;    // 20009
 	uint16_t cur_word, reg_index;
 	uint16_t reg_size;
 	uint16_t i = 0;
@@ -216,19 +217,27 @@ void ProcessIO(void)
     
     if(!USBHandleBusy(USBGenericOutHandle))
     {
+		// 20009 (code review): every bound below was
+		// OUT/IN_PACKET_LENGTH (0xFFFF) against 255-byte buffers, and the parser walked to
+		// a 0xFFFF terminator whatever the host had sent: a read-request packet could
+		// write past InPacket, a short packet replayed stale bytes (register writes)
+		// from an earlier one.  Now bounded by the buffers and by the received length
+		// (0 before the first packet: handle 0 is not a received buffer).
 		gNewData = !gNewData; // toggle new data flag for those watching
 		i = 0;                // reset IN packet pointer
+		out_len = USBGenericOutHandle ? (uint16_t)USBHandleGetLength(USBGenericOutHandle) : 0u;
+		if(out_len > sizeof(OutPacket)) out_len = sizeof(OutPacket);
 
         // PARSE INCOMING PACKET ----------------------------------------------
 		while(1)
 		{
-			if( (n + 2) > OUT_PACKET_LENGTH ) break; // overflow
+			if( (n + 2) > out_len ) break; // overflow (received length)
 
 			cur_word = OutPacket[n] + (OutPacket[n+1] << 8); // get register value
 			n += 2; // move OUT packet pointer
 
 			if ((cur_word == PACKET_TERMINATOR) ||
-                 n > OUT_PACKET_LENGTH) break;        // end of list
+                 n > out_len) break;                  // end of list
 
 			reg_index = cur_word & ~DEVICE_READ;
 
@@ -238,23 +247,23 @@ void ProcessIO(void)
 
             if( (cur_word & DEVICE_READ) == DEVICE_READ )
 			{
-				if( (i + 2) > IN_PACKET_LENGTH ) break;         // overflow
+				if( (i + 2) > sizeof(InPacket) ) break;         // overflow (the buffer)
 				InPacket[i + 1]     = reg_index >> 8;
 				InPacket[i]         = reg_index & 0xff;
 				i = i + 2;        // move IN packet pointer
-				if( (i + reg_size) > IN_PACKET_LENGTH ) break;  // overflow
+				if( (i + reg_size) > sizeof(InPacket) ) break;  // overflow
 				memcpy(InPacket + i, registers[reg_index].ptr, reg_size); 
 				i = i + reg_size; // move IN packet pointer
 			}
 			else
 			{
-			    if( (n + reg_size) > OUT_PACKET_LENGTH ) break; // overflow
+			    if( (n + reg_size) > out_len ) break; // overflow
 				memcpy(registers[reg_index].ptr, OutPacket + n, reg_size);
 				n += reg_size; // move OUT packet pointer
 			}
 		}
 
-		if( (i + 2) > IN_PACKET_LENGTH ) goto crapout5;
+		if( (i + 2) > sizeof(InPacket) ) goto crapout5;
 
 		InPacket[i + 1] = PACKET_TERMINATOR >> 8;
 		InPacket[i]     = PACKET_TERMINATOR & 0xff;
@@ -268,7 +277,7 @@ void ProcessIO(void)
 crapout5:
 		// Arm USB hardware to receive next packet.
         USBGenericOutHandle = USBRxOnePacket((BYTE)USBGEN_EP_NUM,
-                                  (BYTE*)&OutPacket,(WORD)(OUT_PACKET_LENGTH));
+                                  (BYTE*)&OutPacket,(WORD)sizeof(OutPacket));   // was 0xFFFF
 
     //check first few messages for invalid motor velocities
     if(message_counter < 3)
@@ -324,7 +333,7 @@ crapout5:
 void USBCBInitEP(void)
 {
     USBEnableEndpoint(USBGEN_EP_NUM,USB_OUT_ENABLED|USB_IN_ENABLED|USB_DISALLOW_SETUP);
-    USBGenericOutHandle = USBRxOnePacket((BYTE)USBGEN_EP_NUM,(BYTE*)&OutPacket,(WORD)(OUT_PACKET_LENGTH));
+    USBGenericOutHandle = USBRxOnePacket((BYTE)USBGEN_EP_NUM,(BYTE*)&OutPacket,(WORD)sizeof(OutPacket));   // 20009: was 0xFFFF
 }
 
 
