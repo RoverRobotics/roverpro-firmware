@@ -17,7 +17,9 @@ int16_t Xbee_MOTOR_VELOCITY[3], Robot_Motor_TargetSpeedUSB[3];
 volatile uint16_t ol_ramp_ms;
 int state, REG_MOTOR_SLOW_SPEED, Xbee_Low_Speed_mode;
 static uint16_t ramp_param = 660;
-uint16_t fwp_get(uint8_t id) { return id == FWP_OL_RAMP ? ramp_param : 0; }
+static uint16_t flip_param = 248;
+uint16_t ol_flip_zero_first;
+uint16_t fwp_get(uint8_t id) { return id == FWP_OL_RAMP ? ramp_param : id == FWP_FLIP_RAMP ? flip_param : 0; }
 int flipper_apply_min_effort(int e) { return e; }
 
 /* one ms of the main loop's current path: ADC ISR fills the 4-sample ring
@@ -103,6 +105,30 @@ int main(void)
     ol_ramp_ms += 400; high_speed_case();
     printf("     after a 400 ms stall: output %d (max one 50 ms step: %d)\n", Robot_Motor_TargetSpeedUSB[0], 100 + 33);
     CHECK(Robot_Motor_TargetSpeedUSB[0] <= 100 + 33, "stall: at most 50 ms worth of ramp in one pass");
+  }
+  /* --- 2.0.9: flipper reversal goes to 0 first; FLIP_RAMP parameter --- */
+  { int k, during_old = 0;
+    uint16_t z0;
+    ramp_time_to(500, 250, 0, 2);                         /* flipper at +500 */
+    z0 = ol_flip_zero_first;
+    Xbee_MOTOR_VELOCITY[2] = -500;
+    for (k = 0; k < 40; k++) {                            /* 40 ms of 1 ms ticks */
+      ol_ramp_ms++; high_speed_case();
+      if (Robot_Motor_TargetSpeedUSB[2] > 0) during_old++;
+    }
+    if (ol_flip_zero_first != z0) {                       /* the tree has the 2.0.9 change */
+      CHECK(during_old == 0 && Robot_Motor_TargetSpeedUSB[2] < 0 && Robot_Motor_TargetSpeedUSB[2] >= -12 && ol_flip_zero_first == z0 + 1,
+            "2.0.9: flipper +500 -> -500: no pass pushes the old way, output at 0 then ramping (-10 after 40 ms at 248/s), counted (reg 155)");
+      flip_param = 1000;
+      { double tf = ramp_time_to(1000, 250, 0, 2);
+        CHECK(fabs(tf - 1.0) < 0.02, "2.0.9: FLIP_RAMP 1000 duty/s: flipper 0 -> 1000 in 1.0 s"); }
+      flip_param = 248;
+      ramp_time_to(500, 250, 0, 0);                       /* the drive keeps ramping through 0 (unchanged) */
+      Xbee_MOTOR_VELOCITY[0] = -500; ol_ramp_ms++; high_speed_case();
+      CHECK(Robot_Motor_TargetSpeedUSB[0] > 0, "2.0.9: drive sides unchanged (reversal still ramps down through 0)");
+    } else {
+      printf("     (tree without the 2.0.9 flipper change: %d passes pushed the old way)\n", during_old);
+    }
   }
 #endif
 

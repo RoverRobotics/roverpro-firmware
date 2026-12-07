@@ -10,7 +10,7 @@
  *   - a reversal through zero without a stop;
  *   - creep (0.04 m/s) with a 37/63 rise/fall asymmetry of the tach signal.
  * Spike = a reading above 2x the true speed or of the wrong sign.
- * 20008-cl fails the start and creep checks; rc2 must pass all. */
+ * The 2.0.8 first candidate fails the start and creep checks; 2.0.8-rc2 must pass all. */
 #include <stdio.h>
 #include <stdint.h>
 #include <limits.h>

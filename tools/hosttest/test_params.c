@@ -26,7 +26,16 @@ int main(void){
   CHECK(fwp_meta[FWP_WATCHDOG_MS].def == 333 && fwp_meta[FWP_WATCHDOG_MS].min == 100 && fwp_meta[FWP_WATCHDOG_MS].max == 1000, "watchdog 333 ms, bounds 100..1000");
   CHECK(fwp_meta[FWP_TACH_STALE_MS].def == 250 && fwp_meta[FWP_BAT_OC_TRIP].def == 512 && fwp_meta[FWP_BAT_OC_TRIP].max == 512, "20003 values: tach 250 ms, battery trip 512 (can only be lowered)");
   /* 20007: ids 23..31 appended, layout 0x0120 */
-#if defined(FWP_HAS_CL_PRECISION)   /* 20008-cl tree: ids 32..45 appended, layout 0x012E */
+#ifdef FWP_CL_FLAGS_20008_BITS   /* 2.0.9 release: CL_FLAGS default 15 (bits 0..3), 3 before */
+#define EXP_CL_DEF 15
+#else
+#define EXP_CL_DEF 3
+#endif
+#if defined(FWP_HAS_BATCH3)    /* 2.0.9: ids 46..47 appended, layout 0x0130 */
+#define EXP_COUNT 48
+#define EXP_LAYOUT 0x0130u
+#define KP_OLD_MIGRATED 250
+#elif defined(FWP_HAS_CL_PRECISION)   /* 20008-cl tree: ids 32..45 appended, layout 0x012E */
 #define EXP_COUNT 46
 #define EXP_LAYOUT 0x012Eu
 #define KP_OLD_MIGRATED 250   /* a stored KP 150 (the old default) becomes the 20008 default */
@@ -195,11 +204,129 @@ int main(void){
   CHECK(fwp_meta[FWP_KP].def == 250 && fwp_meta[FWP_EST_EDGES].def == 6 && fwp_meta[FWP_EST_WIN_MS].def == 40 &&
         fwp_meta[FWP_EST_DECAY].def == 150 && fwp_meta[FWP_KS_RUN_L].def == 606 && fwp_meta[FWP_KS_RUN_R].def == 621 &&
         fwp_meta[FWP_KS_RUN_L_REV].def == 596 && fwp_meta[FWP_KS_RUN_R_REV].def == 625 && fwp_meta[FWP_KA].def == 900 &&
-        fwp_meta[FWP_V_BREAK].def == 0 && fwp_meta[FWP_KV_HI].def == 0 && fwp_meta[FWP_KP_LO].def == 0 && fwp_meta[FWP_CL_FLAGS].def == 3,
-        "20008 defaults: KP 250, estimate 6 edges / 40 ms / 1.5 periods, running kS 60.6/62.1/59.6/62.5, KA 900, CL_FLAGS 3, the rest off");
+        fwp_meta[FWP_V_BREAK].def == 0 && fwp_meta[FWP_KV_HI].def == 0 && fwp_meta[FWP_KP_LO].def == 0 && fwp_meta[FWP_CL_FLAGS].def == EXP_CL_DEF,
+        "20008 defaults: KP 250, estimate 6 edges / 40 ms / 1.5 periods, running kS 60.6/62.1/59.6/62.5, KA 900, CL_FLAGS 3 (2.0.9: 15), the rest off");
   CHECK(fwp_set(FWP_EST_EDGES, 8) == FWP_W_RANGE && fwp_set(FWP_EST_DECAY, 99) == FWP_W_RANGE && fwp_set(FWP_CL_FLAGS, (uint16_t)(fwp_meta[FWP_CL_FLAGS].max + 1u)) == FWP_W_RANGE &&
         fwp_set(FWP_EST_WIN_MS, 4) == FWP_W_RANGE && fwp_set(FWP_EST_EDGES, 0) == FWP_W_OK && fwp_set(FWP_CL_FLAGS, 0) == FWP_W_OK,
-        "20008 bounds: EST_EDGES <= 7, EST_DECAY >= 100, EST_WIN_MS >= 5, CL_FLAGS above its max refused (3); 0 (= 20007 behaviour) accepted");
+        "20008 bounds: EST_EDGES <= 7, EST_DECAY >= 100, EST_WIN_MS >= 5, CL_FLAGS above its max refused (2.0.8: 3; 2.0.9: 511); 0 (= 20007 behaviour) accepted");
+  /* 2.0.9 */
+#ifdef FWP_IS_20009
+#ifdef FWP_HAS_BATCH3
+  CHECK(fwp_meta[FWP_TACH_FAULT_U].def == 400 && fwp_meta[FWP_CL_FLAGS].max == 511 && fwp_meta[FWP_CL_FLAGS].def == EXP_CL_DEF &&
+        FWP_LAYOUT_WORD == 0x0130u && FWP_FLIP_RAMP == 46 && FWP_BAT_ILIM_PCT == 47 && 160 + 2 * FWP_BAT_ILIM_PCT == 254 &&
+        fwp_set(FWP_CL_FLAGS, 511) == FWP_W_OK && fwp_set(FWP_CL_FLAGS, 512) == FWP_W_RANGE && fwp_set(FWP_CL_FLAGS, 3) == FWP_W_OK,
+        "2.0.9: CL_FLAGS 0..511 (bit 4 thermal derate, bits 5..7, bit 8 low-voltage derate), default 15 (3 in development images); ids 46/47 = FLIP_RAMP / BAT_ILIM_PCT, readback regs 252 / 254 (the last two), layout 0x0130");
+  CHECK(fwp_meta[FWP_FLIP_RAMP].def == 248 && fwp_meta[FWP_FLIP_RAMP].min == 50 && fwp_meta[FWP_FLIP_RAMP].max == 2000 &&
+        fwp_meta[FWP_BAT_ILIM_PCT].def == 80 && fwp_meta[FWP_BAT_ILIM_PCT].min == 50 && fwp_meta[FWP_BAT_ILIM_PCT].max == 95 &&
+        fwp_meta[FWP_BAT_OC_TRIP].def == 512 && fwp_meta[FWP_BAT_OC_TRIP].max == 512 &&
+        fwp_set(FWP_BAT_ILIM_PCT, 96) == FWP_W_RANGE && fwp_set(FWP_BAT_ILIM_PCT, 49) == FWP_W_RANGE && fwp_set(FWP_FLIP_RAMP, 49) == FWP_W_RANGE,
+        "2.0.9: FLIP_RAMP 248 (50..2000), BAT_ILIM_PCT 80 (50..95, never >= the trip), BAT_OC_TRIP still 512 max");
+  fwp_defaults();
+  CHECK(reg(252) == 248 && reg(254) == 80 && 160 + 2 * FWP_COUNT == 256, "2.0.9: regs 252 / 254 read ids 46 / 47; the table now ends at the last 8-bit register");
+  /* a stored 20008 table (0x012E, 46 values): values kept, KP 150 kept (it is a 20008 choice), ids 46..47 default */
+  { uint16_t old[46], crc = 0xFFFF; int k;
+    ee_erase();
+    for (k = 0; k < 46; k++) old[k] = fwp_meta[k].def;
+    old[FWP_KP] = 150; old[FWP_TACH_FAULT_U] = 150; old[FWP_KV_L] = 1868; old[FWP_CL_FLAGS] = 15;
+    crc = fwp_crc16(crc, 0x012Eu);
+    for (k = 0; k < 46; k++) { ee_mem[FWP_EE_BASE + 1 + k] = old[k]; ee_set[FWP_EE_BASE + 1 + k] = 1; crc = fwp_crc16(crc, old[k]); }
+    ee_mem[FWP_EE_BASE] = 0x012Eu; ee_set[FWP_EE_BASE] = 1;
+    ee_mem[FWP_EE_BASE + 47] = crc; ee_set[FWP_EE_BASE + 47] = 1;
+    fwp_load();
+    CHECK((fwp_status & FWP_S_LOADED) && (fwp_status & FWP_S_MIGRATED) && (fwp_status & FWP_S_DIRTY) && !(fwp_status & FWP_S_FALLBACK),
+          "2.0.9: 0x012E table loads: LOADED | MIGRATED | DIRTY, no fault bit");
+    CHECK(fwp_val[FWP_KP] == 150 && fwp_val[FWP_TACH_FAULT_U] == 150 && fwp_val[FWP_KV_L] == 1868 && fwp_val[FWP_CL_FLAGS] == 15 &&
+          fwp_val[FWP_FLIP_RAMP] == 248 && fwp_val[FWP_BAT_ILIM_PCT] == 80,
+          "2.0.9: 20008 values kept (KP 150 NOT migrated to 250, TACH_FAULT_U 150 kept), ids 46..47 at defaults");
+    CHECK(fwp_save() == FWP_SAVE_OK && fwp_ee_read(FWP_EE_BASE) == 0x0130u, "2.0.9: save after migration writes 0x0130");
+    fwp_load();
+    CHECK((fwp_status & FWP_S_LOADED) && !(fwp_status & FWP_S_MIGRATED) && fwp_val[FWP_KP] == 150, "2.0.9: next boot: 0x0130 table, not migrated");
+    ee_erase();
+    for (k = 0; k < 46; k++) { ee_mem[FWP_EE_BASE + 1 + k] = old[k]; ee_set[FWP_EE_BASE + 1 + k] = 1; }
+    ee_mem[FWP_EE_BASE] = 0x012Eu; ee_set[FWP_EE_BASE] = 1; ee_mem[FWP_EE_BASE + 47] = (uint16_t)(crc ^ 4u); ee_set[FWP_EE_BASE + 47] = 1;
+    fwp_load();
+    CHECK((fwp_status & FWP_S_CRC_FAIL) && fwp_val[FWP_KV_L] == fwp_meta[FWP_KV_L].def, "2.0.9: 0x012E table with a bad CRC: CRC_FAIL, defaults");
+    ee_mem[FWP_EE_BASE + 47] = crc;
+    fwp_load(); fwp_set(FWP_KI, 61);
+    { int cut, bad = 0;
+      for (cut = 0; cut <= FWP_COUNT + 2; cut++) {
+        int kk; uint16_t mem[60]; uint8_t set[60];
+        for (kk = 0; kk < 60; kk++) { mem[kk] = ee_mem[FWP_EE_BASE + kk]; set[kk] = ee_set[FWP_EE_BASE + kk]; }
+        ee_writes = 0; ee_fail_after = cut; fwp_save(); ee_fail_after = -1;
+        fwp_load();
+        if (!((fwp_status & FWP_S_LOADED) && (fwp_val[FWP_KI] == 61 || fwp_val[FWP_KI] == 60) && fwp_val[FWP_KV_L] == 1868) &&
+            !((fwp_status & FWP_S_CRC_FAIL) && fwp_val[FWP_KV_L] == fwp_meta[FWP_KV_L].def)) bad++;
+        for (kk = 0; kk < 60; kk++) { ee_mem[FWP_EE_BASE + kk] = mem[kk]; ee_set[FWP_EE_BASE + kk] = set[kk]; }
+        fwp_load(); fwp_set(FWP_KI, 61);
+      }
+      CHECK(bad == 0, "2.0.9: first 0x0130 save over a 0x012E table cut after any word: old, new or defaults + CRC_FAIL, never mixed"); }
+  }
+#ifdef FWP_CL_FLAGS_20008_BITS
+  /* 2.0.9 release: CL_FLAGS default 15.  Upgrade rule: a 0x012E (2.0.8) table could only hold bits 0/1, so on
+   * migration bits 2/3 take the new default and the stored bits 0/1 are kept (3 -> 15, 0 -> 12, 1 -> 13, 2 -> 14);
+   * a value stored in a 0x0130 table is kept as it is, 3 included. */
+  fwp_defaults();
+  CHECK(fwp_val[FWP_CL_FLAGS] == 15 && fwp_meta[FWP_CL_FLAGS].def == 15 && FWP_CL_FLAGS_20008_BITS == 3u,
+        "release: CL_FLAGS default 15 (fwp_defaults / cmd defaults)");
+  { uint8_t h; fwp_link_frame(FWP_CMD_SELECT, FWP_CL_FLAGS, 1); fwp_link_abort();
+    CHECK(fwp_register(146, &h) == 15 && h, "release: reg 146 reports the CL_FLAGS default 15"); }
+  { static const uint16_t in[4] = { 3, 0, 1, 2 }, want[4] = { 15, 12, 13, 14 };
+    uint16_t old[46], crc; int k, c, good = 1;
+    for (c = 0; c < 4; c++) {
+      ee_erase(); crc = 0xFFFF;
+      for (k = 0; k < 46; k++) old[k] = fwp_meta[k].def;
+      old[FWP_CL_FLAGS] = in[c]; old[FWP_KV_L] = 1868;
+      crc = fwp_crc16(crc, 0x012Eu);
+      for (k = 0; k < 46; k++) { ee_mem[FWP_EE_BASE + 1 + k] = old[k]; ee_set[FWP_EE_BASE + 1 + k] = 1; crc = fwp_crc16(crc, old[k]); }
+      ee_mem[FWP_EE_BASE] = 0x012Eu; ee_set[FWP_EE_BASE] = 1;
+      ee_mem[FWP_EE_BASE + 47] = crc; ee_set[FWP_EE_BASE + 47] = 1;
+      fwp_load();
+      if (!((fwp_status & FWP_S_LOADED) && (fwp_status & FWP_S_MIGRATED) && (fwp_status & FWP_S_DIRTY) &&
+            !(fwp_status & FWP_S_FALLBACK) && fwp_val[FWP_CL_FLAGS] == want[c] && fwp_val[FWP_KV_L] == 1868)) good = 0;
+      fwp_load();   /* not saved yet: the next boot migrates the same way */
+      if (fwp_val[FWP_CL_FLAGS] != want[c] || !(fwp_status & FWP_S_MIGRATED)) good = 0;
+      if (fwp_save() != FWP_SAVE_OK || fwp_ee_read(FWP_EE_BASE) != 0x0130u || fwp_ee_read(FWP_EE_BASE + 1 + FWP_CL_FLAGS) != want[c]) good = 0;
+      fwp_load();
+      if (!((fwp_status & FWP_S_LOADED) && !(fwp_status & FWP_S_MIGRATED) && !(fwp_status & FWP_S_DIRTY) && fwp_val[FWP_CL_FLAGS] == want[c])) good = 0;
+    }
+    CHECK(good, "release: 0x012E table CL_FLAGS 3/0/1/2 -> 15/12/13/14 (bits 2/3 on, stored bits 0/1 kept), MIGRATED | DIRTY; same on a reboot before saving; saved as 0x0130 and kept");
+  }
+  { static const uint16_t in[5] = { 3, 0, 1, 7, 511 };
+    uint16_t v[48], crc; int k, c, good = 1;
+    for (c = 0; c < 5; c++) {
+      ee_erase(); crc = 0xFFFF;
+      for (k = 0; k < 48; k++) v[k] = fwp_meta[k].def;
+      v[FWP_CL_FLAGS] = in[c];
+      crc = fwp_crc16(crc, 0x0130u);
+      for (k = 0; k < 48; k++) { ee_mem[FWP_EE_BASE + 1 + k] = v[k]; ee_set[FWP_EE_BASE + 1 + k] = 1; crc = fwp_crc16(crc, v[k]); }
+      ee_mem[FWP_EE_BASE] = 0x0130u; ee_set[FWP_EE_BASE] = 1;
+      ee_mem[FWP_EE_BASE + 49] = crc; ee_set[FWP_EE_BASE + 49] = 1;
+      fwp_load();
+      if (!((fwp_status & FWP_S_LOADED) && !(fwp_status & FWP_S_MIGRATED) && !(fwp_status & FWP_S_DIRTY) &&
+            fwp_val[FWP_CL_FLAGS] == in[c])) good = 0;
+    }
+    CHECK(good, "release: a CL_FLAGS value stored in a 0x0130 table (3, 0, 1, 7, 511) is kept, not migrated, not dirty");
+  }
+  {   /* an explicit write of 3 on 2.0.9, saved, survives a reboot */
+    ee_erase(); fwp_defaults();
+    CHECK(fwp_set(FWP_CL_FLAGS, 3) == FWP_W_OK && fwp_save() == FWP_SAVE_OK, "release: CL_FLAGS 3 written and saved on 2.0.9");
+    fwp_val[FWP_CL_FLAGS] = 15; fwp_load();
+    CHECK((fwp_status & FWP_S_LOADED) && !(fwp_status & FWP_S_MIGRATED) && fwp_val[FWP_CL_FLAGS] == 3, "release: ... and is 3 after the next boot");
+  }
+  { uint16_t old[32], crc = 0xFFFF; int k;   /* a 2.0.7 table (no CL_FLAGS id): the default, 15 */
+    ee_erase();
+    for (k = 0; k < 32; k++) old[k] = fwp_meta[k].def;
+    crc = fwp_crc16(crc, 0x0120u);
+    for (k = 0; k < 32; k++) { ee_mem[FWP_EE_BASE + 1 + k] = old[k]; ee_set[FWP_EE_BASE + 1 + k] = 1; crc = fwp_crc16(crc, old[k]); }
+    ee_mem[FWP_EE_BASE] = 0x0120u; ee_set[FWP_EE_BASE] = 1; ee_mem[FWP_EE_BASE + 33] = crc; ee_set[FWP_EE_BASE + 33] = 1;
+    fwp_load();
+    CHECK((fwp_status & FWP_S_MIGRATED) && fwp_val[FWP_CL_FLAGS] == 15, "release: a 0x0120 table (no CL_FLAGS) migrates with CL_FLAGS 15");
+    ee_erase(); fwp_load();
+    CHECK((fwp_status & FWP_S_NO_TABLE) && fwp_val[FWP_CL_FLAGS] == 15, "release: no stored table (erased by a PICkit): CL_FLAGS 15");
+  }
+#endif
+#endif
+#endif
   fwp_defaults();
   { uint16_t old[32], crc = 0xFFFF; int k;
     ee_erase();
@@ -213,7 +340,7 @@ int main(void){
     CHECK((fwp_status & FWP_S_LOADED) && (fwp_status & FWP_S_MIGRATED) && (fwp_status & FWP_S_DIRTY) && !(fwp_status & FWP_S_FALLBACK),
           "20008: 0x0120 table loads: LOADED | MIGRATED | DIRTY, no fault bit");
     CHECK(fwp_val[FWP_KV_L] == 1868 && fwp_val[FWP_MEAS_ALPHA] == 800 && fwp_val[FWP_U_SLEW] == 2000 && fwp_val[FWP_KP] == 250 &&
-          fwp_val[FWP_EST_EDGES] == 6 && fwp_val[FWP_CL_FLAGS] == 3 && fwp_val[FWP_SP_ACCEL] == 20000,
+          fwp_val[FWP_EST_EDGES] == 6 && fwp_val[FWP_CL_FLAGS] == EXP_CL_DEF && fwp_val[FWP_SP_ACCEL] == 20000,
           "20008: 20007 values kept (KP 150 = old default -> 250), ids 32..45 at defaults");
     ee_mem[FWP_EE_BASE + 33] = (uint16_t)(crc ^ 0x0100u);
     fwp_load();

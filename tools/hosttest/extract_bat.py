@@ -12,5 +12,6 @@ a = s.index(' \tif(BATVolCheckingTimerExpired==True)')
 b = s.index(' \tif(BATRecoveryTimerExpired==True)')
 out = ('/* extracted from device_robot_motor.c -- do not edit */\n#include "bat_stubs.h"\n'
        'void bat_check_block(void)\n{\n  int i; long temp1, temp2;\n  static int overcurrent_counter = 0;\n'
+       + ('  uint8_t injected;   /* 2.0.9 */\n' if 'closed_loop_hook_take' in s else '')
        + block_from(s, a) + '\n' + block_from(s, b) + '\n}\n')
 open(sys.argv[2], 'w').write(out)

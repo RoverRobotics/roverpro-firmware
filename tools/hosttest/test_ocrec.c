@@ -31,6 +31,12 @@ void closed_loop_note_bat_current(unsigned int a, unsigned int b) { sc_oclog_cur
 void closed_loop_note_bat_oc(unsigned int a, unsigned int b, uint16_t lvl)
 { sc_oclog_trip(&oc_log, (uint16_t)a, (uint16_t)b, lvl, tel_count, cl_samples, effort[0], effort[1], cl_mode); }
 
+/* 2.0.9: the test-hook injection and the counter trace (trees without
+ * them never call these, and the checks below are skipped) */
+static int hook_calls, inject_now, occ_last = -1, occ_max;
+uint8_t closed_loop_hook_take(void) { hook_calls++; if (inject_now) { inject_now = 0; return 1; } return 0; }
+void closed_loop_note_oc_counter(int counter) { occ_last = counter; if (counter > occ_max) occ_max = counter; }
+
 static int ms_now, trip_ms;
 /* one ms: ADC ring at the given levels, the 1 kHz check, Timer1 timers */
 static void ms(int a, int b)
@@ -77,6 +83,29 @@ int main(void)
   { int k; for (k = 0; k < 40000; k++) { oc_log.trips = (uint16_t)(0x7FFE); }
     sc_oclog_trip(&oc_log, 1, 1, 512, 0, 0, 0, 0, 0); sc_oclog_trip(&oc_log, 1, 1, 512, 0, 0, 0, 0, 0);
     CHECK(oc_log.trips < 0x8000u, "trip counter is 15 bit (never reads as 0x8000 unsupported)"); }
+  if (hook_calls) {   /* 2.0.9 */
+    int k, trips0;
+    trip_level = 512; OverCurrent = 0; run(300, 30, 30);
+    CHECK(!OverCurrent && occ_last == 0, "2.0.9: counter trace reads 0 at normal load");
+    /* the existing rule, documented: both packs above 2/3 (341) -> separate spikes add up */
+    trips0 = oc_log.trips; occ_max = 0;
+    for (k = 0; k < 5; k++) { run(2, 600, 400); run(5, 450, 400); }
+    CHECK(oc_log.trips == trips0 && !OverCurrent && occ_last == 10 && occ_max == 10,
+          "2.0.9: 5 separate 2 ms spikes with both packs > 341: no trip yet, reg 145 traces count 10 (spikes add up; the rule is unchanged)");
+    run(1, 600, 400);
+    CHECK(oc_log.trips == trips0 + 1 && OverCurrent,
+          "2.0.9: the 11th ms over the level (not consecutive) trips -- 20008 behaviour kept: a consecutive rule would loosen the protection");
+    run(150, 30, 30);
+    { int prev = oc_log.trips; run(1, 600, 400);
+      CHECK(oc_log.trips == prev && occ_last == 1, "2.0.9: after a ms below 2/3 the count restarts (1 ms over: count 1, no trip)"); }
+    run(300, 30, 30);
+    trips0 = oc_log.trips;
+    inject_now = 1; run(1, 60, 40);
+    CHECK(oc_log.trips == trips0 + 1 && OverCurrent && (oc_log.info & 0x300) == 0 && oc_log.bat[0] == 60,
+          "2.0.9: an armed injection trips in the same ms through the normal path (context: currents 60 / 40, no side flagged = injected)");
+    run(150, 30, 30);
+    CHECK(!OverCurrent, "2.0.9: an injected trip recovers like a real one");
+  }
   printf(fails ? "\n%d FAILURES\n" : "\nALL PASS\n", fails);
   return fails != 0;
 }

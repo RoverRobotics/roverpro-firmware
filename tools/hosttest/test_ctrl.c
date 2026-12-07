@@ -78,7 +78,7 @@ static void gains_default(sc_gains_t *g, double ks) {
    * effort rise limit off (the 20004..20006 defaults); the 20007 defaults
    * are applied in gains_20007() and tested from section 9 on */
   g->accel = 0; g->decel = 0; g->u_slew = 0;
-  g->tach_fault_u = 150.0f; g->tach_fault_n = fwp_meta[FWP_TACH_FAULT_MS].def / 10u;
+  g->tach_fault_u = 150.0f;   /* 2.0.9: the guard tests keep the 2.0.8 threshold (default now 400, test_stickslip) */ g->tach_fault_n = fwp_meta[FWP_TACH_FAULT_MS].def / 10u;
   g->ilim = fwp_meta[FWP_ILIM_L].def;
 }
 
@@ -419,6 +419,14 @@ int main(void) {
     for (k = 0; k < 250; k++) sc_oc_step(&o, 0, 1, 0);
     sc_oc_step(&o, 1, 2, 0);
     CHECK(o.state != SC_OC_LATCHED, "OC_WINDOW_MS 2000: a second trip 3.6 s later does not latch");
+    /* 2.0.9: ramps below ~1.53 duty/s gave a ramp-back count above 65535
+     * (float -> uint16_t, undefined); now clamped (OC_RAMP 50..2000 never got there) */
+#ifdef SC_FL_STICK   /* 2.0.9 tree */
+    sc_oc_config(&o, 500, 1.2f, 3, 10000);
+    CHECK(o.rampback_n == 65535u, "OC ramp 1.2 duty/s: ramp-back count clamped to 65535 (before: undefined conversion)");
+#endif
+    sc_oc_config(&o, 500, 330.0f, 3, 10000);
+    CHECK(o.rampback_n == 303u, "OC ramp 330 duty/s (default): ramp-back 303 samples as before");
   }
 
   printf(fails ? "\n%d FAILURES\n" : "\nALL PASS\n", fails);

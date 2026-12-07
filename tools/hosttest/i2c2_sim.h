@@ -22,16 +22,17 @@ typedef struct {
   int     t1, t2;            /* temperatures, degC */
   int     writes_0b_zero;    /* runtime writes of 0 to 0x0B (after sim_mark_boot_done) */
   int     auto_ignores_0b;   /* variant: 0x0B writes in automatic mode are ignored */
-  int     drop_writes;       /* data bytes are ACKed but not stored (chip not ready) */
-  int     read_const;        /* >= 0: every register read returns this byte (read-back semantics differ) */
-  int     v12;               /* the fan has its supply; 0 = tach stalled (0xFF) */
-  int     tach_zero;         /* tach not measuring: reg 0x18 reads 0x00 */
+  int     drop_writes;       /* 2.0.9: data bytes are ACKed but not stored (chip not ready) */
+  int     read_const;        /* 2.0.9: >= 0: every register read returns this byte (read-back semantics differ) */
+  int     v12;               /* 2.0.9: the fan has its +12 V (carrier board); 0 = tach stalled (0xFF) */
+  int     tach_zero;         /* 2.0.9: tach not measuring: reg 0x18 reads 0x00 */
 } sim_fan_t;
 typedef struct {
   uint16_t soc;
   uint8_t  ptr;
   int present;
   int stuck_when_addressed;  /* holds SCL low after its address byte, until a bus clear */
+  /* 2.0.9: battery and bus-clear behaviour */
   char     name[16];         /* SBS DeviceName (0x21), block read: length byte, then the characters */
   int      needs_rs;         /* a STOP after the command byte loses it: the read address is NACKed */
   int      refuses_rs;       /* a repeated START after the command byte loses it (needs STOP + START) */
@@ -43,9 +44,9 @@ extern sim_fan_t sim_fan;
 extern sim_bat_t sim_bat;
 extern int sim_bus_stuck;       /* SCL held low by someone: nothing completes until cleared */
 extern int sim_bus_stuck_permanent;
-extern int sim_sda_low;         /* SDA held low (slave mid-byte): START refused until a bus clear */
+extern int sim_sda_low;         /* 2.0.9: SDA held low (slave mid-byte): START refused until a bus clear */
 extern int sim_sda_low_permanent;
-extern int sim_restarts;        /* repeated STARTs seen */
+extern int sim_restarts;        /* 2.0.9: repeated STARTs seen */
 extern int sim_collision_once;  /* next START loses arbitration (BCL) */
 extern int sim_recoveries;
 extern int sim_txn_to[128];     /* address bytes seen per 7-bit address */
