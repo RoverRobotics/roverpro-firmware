@@ -7,7 +7,9 @@ addressed, what was changed, how it was checked and what was measured. What 2.0.
 [compare-2.0.0-to-2.0.9.md](compare-2.0.0-to-2.0.9.md).
 
 Development images were built with the same reproducible build as the releases. They all reported BuildNO 20009,
-with other source hashes than the release; they were never published. All robot tests were on one Rover Pro test
+with other source hashes than the release. They are kept as history, not for use, in
+[release/dev-2.0.9](../release/dev-2.0.9/README.md) as `dev.1` to `dev.14`, with their checksums and known problems;
+they cannot be rebuilt from this repository (their development sources differ from every commit here). All robot tests were on one Rover Pro test
 robot with 10" wheels, on a jack stand, on concrete and on a rubber mat.
 
 Speeds are per side unless stated: an in-place turn at 0.2 rad/s asks each side for 0.06 m/s, at 0.1 rad/s for
@@ -33,6 +35,8 @@ controller, 15 adds the 2.0.9 low-speed handling (bits 2 and 3) and is the 2.0.9
 
 ## Stage 0: the starting point
 
+Image: 2.0.8-rc2 (release, [notes](../release/notes/v2.0.8-rc2.md)).
+
 2.0.8-rc2 was the best build. Its open item was a field report: during slow in-place turns the speed reading of one
 side dropped to zero again and again, with spikes in between, and the turn ran jerky. On concrete at 0.2 rad/s
 (0.06 m/s per side) the side running loaded in **reverse** showed:
@@ -52,6 +56,8 @@ Pushed through the blanks, the true speed overshot. Real stiction was there too 
 a running level of about 97 duty), but a friction model alone did not reproduce the logs; the blanks did.
 
 ## Stage 1: first measurements and first fixes
+
+Images: [dev.1](../release/dev-2.0.9/firmware-20009-dev.1.manifest.txt) (first image, not run on the robot), [dev.2](../release/dev-2.0.9/firmware-20009-dev.2.manifest.txt) (the robot results below). Known problem of both: the one-edge rule, fixed in dev.4.
 
 **Changes.** A stick-slip handling switch (`CL_FLAGS` bit 2): hold the last good reading through a short blank,
 give a stuck side a bounded break-away kick, learn the break-away effort, and let the tach-fault guard count only a
@@ -79,6 +85,8 @@ rocking pattern.
 
 ## Stage 2: protection and housekeeping (in parallel)
 
+Images: [dev.1](../release/dev-2.0.9/firmware-20009-dev.1.manifest.txt) (first build of these items), [dev.2](../release/dev-2.0.9/firmware-20009-dev.2.manifest.txt) (low-voltage derate, fan tach), [dev.3](../release/dev-2.0.9/firmware-20009-dev.3.manifest.txt) (tach unavailable), [dev.5](../release/dev-2.0.9/firmware-20009-dev.5.manifest.txt) (second, time-based fan burst), [dev.10](../release/dev-2.0.9/firmware-20009-dev.10.manifest.txt) (fan alarm off).
+
 Alongside the control work, the parts of 2.0.9 that do not touch the speed reading were built and tested on the
 host models:
 
@@ -102,6 +110,8 @@ host models:
 
 ## Stage 3: the net-step rule
 
+Images: [dev.4](../release/dev-2.0.9/firmware-20009-dev.4.manifest.txt); [dev.5](../release/dev-2.0.9/firmware-20009-dev.5.manifest.txt) has the same control code (plus the late fan burst of stage 2) and gave the robot result below.
+
 **Change (bit 3).** An edge against the measured direction is a step back and gives no interval; the following
 edges in the travel direction first cancel those steps; only real progress gives an interval, measured from the
 last progress edge. A reversal is believed after 2 net steps when the command asks for it, 3 with no command and 6
@@ -124,6 +134,8 @@ effort until the track broke free at 117–226 duty.
 
 ## Stage 4: the slow stall
 
+Image: [dev.6](../release/dev-2.0.9/firmware-20009-dev.6.manifest.txt).
+
 **Change (bit 2).** A reading in the commanded direction below a fraction of the setpoint that does not rise for
 0.15 s is a stall: the integral rises at 1500 duty/s, may pass the effort rise limit only up to 250 duty, never
 exceeds `TACH_FAULT_U`, and keeps half of what it added at the first progress. Variants that ended the kick later,
@@ -139,6 +151,8 @@ read −169 mm/s with a yaw jump to 0.32 rad/s (target 0.2), and **the first rea
 filter.
 
 ## Stage 5: gear lash at reversals, creep stalls
+
+Image: [dev.7](../release/dev-2.0.9/firmware-20009-dev.7.manifest.txt).
 
 **Cause of the start reading.** After a reversal the rotor first turns through the gearbox lash, so its first hall
 steps come faster than the track moves. The 2.0.8 filter happened to skip them (it blanked 5 edges); the net-step
@@ -159,6 +173,8 @@ about 0.07.
 
 ## Stage 6: very low setpoints
 
+Image: [dev.8](../release/dev-2.0.9/firmware-20009-dev.8.manifest.txt) (its robot result opens stage 7).
+
 **Finding.** At 0.02 m/s a loaded track on concrete has no stable running point: its friction falls with speed
 faster than the speed term of the effort rises, so it either stops or runs at about twice the setpoint, with a
 reading only every 70 ms. No controller can hold it smoothly; the kick made each slip larger than it needs to be.
@@ -171,6 +187,8 @@ groups).
 lower. It does not make 0.02 m/s smooth; it makes each slip smaller.
 
 ## Stage 7: the start-reading cap
+
+Image: [dev.9](../release/dev-2.0.9/firmware-20009-dev.9.manifest.txt) (not run on the robot; the reference build for the later stages).
 
 **Robot finding.** At 0.2 rad/s, 2 readings in 32 side-starts still exceeded 0.09 m/s: one start artefact
 (−0.113 m/s while the track was slow; a lash longer than 3 edges) and one break-away surge (about 0.11 m/s for
@@ -189,6 +207,8 @@ reference "best proven" build for everything that followed.
 
 ## Stage 8: independent reviews
 
+Image: [dev.10](../release/dev-2.0.9/firmware-20009-dev.10.manifest.txt) (the fixes below). Known problem: its progress guard stopped loaded tracks, see stage 9.
+
 Three review rounds looked at the whole 2.0.9 tree with their own harnesses: models of hand holds and blocked
 tracks, a property fuzzer for the speed controller, a fuzzer for the serial parser, strict sanitizers and a
 mechanical check of every reject path. They found:
@@ -203,6 +223,8 @@ mechanical check of every reject path. They found:
 | **Fan alarm** false on the test robot | Tach alternated while the fan turned | Alarm off, no tach-based burst extension |
 
 ## Stage 9: keep pushing
+
+Image: [dev.11](../release/dev-2.0.9/firmware-20009-dev.11.manifest.txt).
 
 The first fix for the blocked track latched feedforward-only when a track made no progress under high effort for
 0.5 s. In the model that bounded the release peak to about 1.02 × the setpoint, but it also **stopped real loads**:
@@ -225,6 +247,8 @@ still falls back in about 1 s after 3 retries; releases after 1–5 s holds at 0
 above 1.2 × for at most 0.24 s (16 × for 2.2–2.7 s before).
 
 ## Stage 10: no regression against the best proven build
+
+Images: [dev.12](../release/dev-2.0.9/firmware-20009-dev.12.manifest.txt) (round-3 fixes), [dev.13](../release/dev-2.0.9/firmware-20009-dev.13.manifest.txt) (start phase), [dev.14](../release/dev-2.0.9/firmware-20009-dev.14.manifest.txt) (final development image).
 
 Two more review rounds judged every change against the stage 7 build, row by row, with the tests made permanent in
 `tools/hosttest`:
@@ -257,6 +281,8 @@ the final code (about 580 simulated hours, 207 million samples): 0 violations. T
 2 × 300 s (259 million iterations, 4.1 GB of input): 0 armed commands or parameter writes across a reject.
 
 ## Stage 11: robot tests of the final development image
+
+Image: [dev.14](../release/dev-2.0.9/firmware-20009-dev.14.manifest.txt).
 
 The final development image has the same control code as the release (the release differs only in the
 `CL_FLAGS` default, the migration rule and rewritten comments).
@@ -311,6 +337,8 @@ Concrete, firmware closed loop, flags 15, distances measured with a tape:
 No faults; every stop path (zero command, e-stop, command timeout) worked.
 
 ## Stage 12: the release image
+
+Image: the 2.0.9 release ([notes](../release/notes/v2.0.9.md)), source hash `0abbf2e6`.
 
 - `CL_FLAGS` default 3 → 15, and the migration rule for a 2.0.8 table (bits 2 and 3 on, stored bits kept), so a
   board upgraded with its parameters gets the same behaviour as a fresh one.

@@ -51,7 +51,8 @@ robot) is kept as it was.
 
 ## Releases
 
-Hex files are attached to the GitHub releases of this repository, not committed. Every release has a manifest with
+Hex files are attached to the GitHub releases of this repository, not committed (the only committed hexes of the
+2.0.x line are the 2.0.9 development images, kept as history, see below). Every release has a manifest with
 its BuildNO, source hash and md5, and every line of [release/builds.txt](release/builds.txt) can be rebuilt
 byte-for-byte from its commit (`./build.sh verify-all`, also run by CI).
 
@@ -88,6 +89,11 @@ Release notes: [v2.0.9](release/notes/v2.0.9.md), [v2.0.8-rc2](release/notes/v2.
 
 What changed in each build, and why, is in [CHANGELOG.md](CHANGELOG.md).
 
+**Development images.** The 14 development images built on the way to 2.0.9 are kept as history in
+[release/dev-2.0.9](release/dev-2.0.9/README.md) (`dev.1` … `dev.14`, with checksums, stage and known problems). They
+are not for normal use, cannot be rebuilt from this repository and are not in `release/builds.txt`; do not flash them
+on robots in service.
+
 A board reports what it runs: register 40 = BuildNO, registers 72/74 = version, 76/78 = source hash, 80/82 = build
 date. Match the source hash with the release manifest to know exactly which source a board runs.
 
@@ -103,6 +109,7 @@ date. Match the source hash with the release manifest to know exactly which sour
 | `tools/hosttest/` | Host tests: the firmware's own C code compiled with gcc, ASan and UBSan |
 | `tools/*.py`, `tools/shipped_plib_i2c_shim.s` | Hex checks and image comparison tools; the plib I2C machine code of the shipped image |
 | `release/builds.txt`, `release/notes/` | Release table (BuildNO, date, source hash, md5) and release notes |
+| `release/dev-2.0.9/` | The 2.0.9 development images with manifests: history only, not for use, not reproducible from this repository |
 | `docs/` | Design notes: registers, parameters, closed loop, start-up, battery overcurrent, fan |
 | `.github/workflows/ci.yml` | CI: host tests, ShellCheck, firmware build and reproducibility checks |
 
