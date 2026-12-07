@@ -18,6 +18,13 @@ int flipper_apply_min_effort(int effort);
 void closed_loop_note_voltage(unsigned int a, unsigned int b);
 uint16_t fw_capabilities(void);
 uint16_t closed_loop_register(uint8_t reg);
+int closed_loop_thermal_limit(int duty);   /* 20009: thermal derate, battery soft limit and low-voltage derate */
+/* 20009 */
+uint8_t closed_loop_schedule(uint8_t tick_due);              /* 1 = run handle_closed_loop_control now */
+void    closed_loop_hook_frame(uint8_t cmd, uint8_t val, int motors_neutral);   /* UART RX ISR */
+void    closed_loop_hook_tick_ms(void);                      /* main loop, 1 kHz */
+uint8_t closed_loop_hook_take(void);                         /* 1 kHz battery check: inject a trip */
+void    closed_loop_note_oc_counter(int counter);            /* 1 kHz battery check */
 /* 20007 */
 void closed_loop_note_bat_current(unsigned int a, unsigned int b);
 void closed_loop_note_bat_oc(unsigned int a, unsigned int b, uint16_t trip_level);

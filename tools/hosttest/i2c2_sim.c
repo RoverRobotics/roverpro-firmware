@@ -11,7 +11,7 @@ uint16_t I2C2RCV = 0;
 sim_fan_t sim_fan;
 sim_bat_t sim_bat;
 int sim_bus_stuck, sim_bus_stuck_permanent, sim_collision_once, sim_recoveries;
-int sim_sda_low, sim_sda_low_permanent, sim_restarts;
+int sim_sda_low, sim_sda_low_permanent, sim_restarts;   /* 2.0.9 */
 int sim_txn_to[128];
 int sim_reads_ptrless;
 
@@ -66,11 +66,11 @@ uint8_t sim_fan_applied(void)
 static uint8_t fan_read(void)
 {
   uint8_t p = sim_fan.ptr;
-  if (sim_fan.read_const >= 0) return (uint8_t)sim_fan.read_const;
+  if (sim_fan.read_const >= 0) return (uint8_t)sim_fan.read_const;   /* 2.0.9 */
   if (p == 0x00) return (uint8_t)sim_fan.t1;
   if (p == 0x01) return (uint8_t)sim_fan.t2;
   if (p == 0x0D) return sim_fan_applied();
-  if (p == 0x18) {                       /* fan 1 tach (1.95 kHz cycles between pulses) */
+  if (p == 0x18) {                       /* 2.0.9: fan 1 tach (1.95 kHz cycles between pulses) */
     uint8_t d = sim_fan_applied();
     if (sim_fan.tach_zero) return 0x00;
     if (!sim_fan.v12 || d < 30) return 0xFF;            /* stalled / overflow */
@@ -91,7 +91,7 @@ void sim_step(void)
   }
   if (I2C2CONbits.PEN) {
     I2C2CONbits.PEN = 0; bus = B_IDLE;
-    if (sim_bat.cmd_pending && sim_bat.needs_rs) sim_bat.cmd_lost = 1;
+    if (sim_bat.cmd_pending && sim_bat.needs_rs) sim_bat.cmd_lost = 1;   /* 2.0.9 */
     sim_bat.cmd_pending = 0;
     return;
   }
@@ -107,7 +107,7 @@ void sim_step(void)
         I2C2STATbits.ACKSTAT = 1; bus = B_IDLE; return;
       }
       if (dev == 2 && sim_bat.nack_next > 0) { sim_bat.nack_next--; I2C2STATbits.ACKSTAT = 1; bus = B_IDLE; return; }
-      if (dev == 2 && (b & 1) && sim_bat.cmd_lost) {               /* lost its command */
+      if (dev == 2 && (b & 1) && sim_bat.cmd_lost) {               /* 2.0.9: lost its command */
         sim_bat.cmd_lost = 0; I2C2STATbits.ACKSTAT = 1; bus = B_IDLE; return;
       }
       if (dev == 2 && !(b & 1)) sim_bat.cmd_lost = 0;
@@ -128,7 +128,7 @@ void sim_step(void)
         }
       } else if (dev == 2) {
         sim_bat.ptr = b;
-        sim_bat.cmd_pending = 1;
+        sim_bat.cmd_pending = 1;   /* 2.0.9 */
       }
       first = 0;
       return;
@@ -140,7 +140,7 @@ void sim_step(void)
     I2C2CONbits.RCEN = 0;
     if (bus != B_READ) { I2C2RCV = 0xFF; return; }
     if (dev == 1) I2C2RCV = fan_read();
-    else if (sim_bat.ptr == 0x21) {                                  /* block read DeviceName */
+    else if (sim_bat.ptr == 0x21) {                                  /* 2.0.9: block read DeviceName */
       int n = (int)strlen(sim_bat.name);
       I2C2RCV = rd_idx == 0 ? (uint8_t)n : (rd_idx <= n ? (uint8_t)sim_bat.name[rd_idx - 1] : 0);
     }
@@ -171,9 +171,9 @@ uint8_t i2c2_hal_collision(void)
   return c;
 }
 void i2c2_hal_start(void)   { I2C2CONbits.SEN = 1; }
-void i2c2_hal_restart(void) { I2C2CONbits.RSEN = 1; }
-uint8_t i2c2_hal_rsen_busy(void) { return I2C2CONbits.RSEN; }
-uint8_t i2c2_hal_lines(void)
+void i2c2_hal_restart(void) { I2C2CONbits.RSEN = 1; }                    /* 2.0.9 */
+uint8_t i2c2_hal_rsen_busy(void) { return I2C2CONbits.RSEN; }           /* 2.0.9 */
+uint8_t i2c2_hal_lines(void)                                            /* 2.0.9 */
 {
   return (uint8_t)((sim_sda_low ? 0u : 1u) | (sim_bus_stuck ? 0u : 2u));
 }
@@ -182,14 +182,18 @@ void i2c2_hal_tx(uint8_t b) { I2C2TRN = b; I2C2STATbits.TRSTAT = 1; }
 void i2c2_hal_rcen(void)    { I2C2CONbits.RCEN = 1; }
 uint8_t i2c2_hal_rx(void)   { return (uint8_t)I2C2RCV; }
 void i2c2_hal_ack(uint8_t nack) { I2C2CONbits.ACKDT = nack ? 1 : 0; I2C2CONbits.ACKEN = 1; }
+#ifdef I2C2J_REC_SDA_LOW            /* 2.0.9: the bus clear reports the line state */
+uint8_t i2c2_hal_recover(void)
+#else
 static uint8_t recover_impl(void);
 void i2c2_hal_recover(void) { (void)recover_impl(); }
 static uint8_t recover_impl(void)
+#endif
 {
   uint8_t st = 0;
   sim_recoveries++;
   if (!sim_bus_stuck_permanent) sim_bus_stuck = 0;
-  if (!sim_sda_low_permanent) sim_sda_low = 0;                           /* 9 clocks free it */
+  if (!sim_sda_low_permanent) sim_sda_low = 0;                           /* 2.0.9: 9 clocks free it */
   if (sim_sda_low) st |= 0x01u;
   if (sim_bus_stuck) st |= 0x02u;
   sim_bat.cmd_pending = sim_bat.cmd_lost = 0;

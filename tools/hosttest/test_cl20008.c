@@ -24,7 +24,7 @@ static void defaults(sc_gains_t *g, int side) {
   g->v_break = fwp_meta[FWP_V_BREAK].def; g->ka = fwp_meta[FWP_KA].def * 1e-6f;
   g->kv_hi = fwp_meta[FWP_KV_HI].def * 1e-5f; g->v_knee = fwp_meta[FWP_V_KNEE].def;
   g->kp_lo = fwp_meta[FWP_KP_LO].def * 1e-4f; g->v_sched = fwp_meta[FWP_V_SCHED].def;
-  g->flags = (uint8_t)fwp_meta[FWP_CL_FLAGS].def;
+  g->flags = 3;   /* the 20008 default (bits 0/1); 2.0.9 defaults to 15, this suite checks the 20008 additions */
 }
 
 static void edges_from(sc_edges_t *e, const uint16_t *ts_oldest_first, int n, uint16_t now) {
@@ -62,7 +62,7 @@ int main(void) {
     edges_from(&e, t, 8, (uint16_t)(t[7] + 10));
     ts = sc_est(&e, 625, 1, 7, 6000, 150, &v, &used);
 #ifdef SC_EST_RC2
-    CHECK(ts == SC_TACH_OK && used == 6 && fabsf(v - 2000.0f) < 0.5f, "Timer5 wrap inside the window: exact (rc2: even count, 6 of 7)");
+    CHECK(ts == SC_TACH_OK && used == 6 && fabsf(v - 2000.0f) < 0.5f, "Timer5 wrap inside the window: exact (2.0.8-rc2: even count, 6 of 7)");
 #else
     CHECK(ts == SC_TACH_OK && used == 7 && fabsf(v - 2000.0f) < 0.5f, "Timer5 wrap inside the window: exact");
 #endif
@@ -77,7 +77,7 @@ int main(void) {
     edges_from(&e, t, 1, (uint16_t)(t[0] + 50000));
     ts = sc_est(&e, 1250, 1, 6, 6000, 150, &v, &used);
 #ifdef SC_EST_RC2
-    CHECK(ts == SC_TACH_NONE && v == 0.0f && used == 0, "fewer than 2 edges: no reading (rc2; 20008-cl held the IC period)");
+    CHECK(ts == SC_TACH_NONE && v == 0.0f && used == 0, "fewer than 2 edges: no reading (2.0.8-rc2; the first 2.0.8 candidate held the IC period)");
     /* 2 edges: one interval; 3 edges: two intervals even beyond the window */
     edges_from(&e, t, 2, (uint16_t)(t[1] + 10));
     ts = sc_est(&e, 625, 1, 6, 300, 150, &v, &used);

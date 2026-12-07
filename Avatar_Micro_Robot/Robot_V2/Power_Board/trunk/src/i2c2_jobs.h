@@ -45,10 +45,35 @@
 #define I2C2J_FAN_REG_TEMP2    0x01u
 #define I2C2J_FAN_REG_DUTY_SET 0x0Bu  /* PWM1 target duty (manual mode) */
 #define I2C2J_FAN_REG_DUTY_NOW 0x0Du  /* PWM1 instantaneous duty */
+#define I2C2J_FAN_REG_TACH1    0x18u  /* 20009: fan 1 tach count (1.95 kHz cycles between pulses; 0xFF stalled) */
 #define I2C2J_FAN_REG_CONFIG   0x11u  /* fan configuration: automatic / manual */
 #define I2C2J_FAN_AUTO_CONFIG  0x3Cu  /* as FANCtrlIni: both temperature inputs, higher wins */
 #define I2C2J_FAN_MANUAL_CONFIG 0x00u /* as FANCtrlIni boot burst */
 #define I2C2J_SBS_REL_SOC      0x0Du  /* RelativeStateOfCharge */
+
+/* 20009 (docs/fan-and-i2c2.md): bus health.
+ * - I2C2J_CONSEC_CLEAR failed jobs in a row (any job, NACK, collision or
+ *   timeout; reset by any success) clear the bus (9 clocks + STOP), not only a
+ *   timeout.  One absent device (battery A NACKing) cannot reach it alone
+ *   while the fan chip answers, because every fan-chip success resets it.
+ * - a collision at START (lost arbitration / bus busy) clears the bus at once.
+ * - START is only issued with both lines high (i2c2_hal_lines()); a line held
+ *   low ends in the step timeout, which clears the bus.
+ * - battery A Read Word: repeated START (SMBus spec, as the I2C3 battery-B
+ *   read and the upstream rewrite) first; after I2C2J_BAT_SWITCH consecutive
+ *   failures the engine switches to STOP + START (the 20007 method) and back,
+ *   so whichever the gauge accepts wins; reg 103 bit 8 shows the method. */
+#define I2C2J_CONSEC_CLEAR     4u
+#define I2C2J_BAT_SWITCH       8u
+#define I2C2J_FAN_LOST_MS      5000u  /* no fan-chip transaction succeeded for this long: reg 103 bit 9 */
+#define I2C2J_BAT_RS           1u     /* bat_method: repeated START */
+#define I2C2J_BAT_STOPSTART    0u     /* bat_method: STOP + START (20007) */
+/* i2c2_hal_recover() result bits */
+#define I2C2J_REC_SDA_LOW      0x01u  /* SDA still low after 9 clocks */
+#define I2C2J_REC_SCL_LOW      0x02u  /* SCL held low (clock stretched or shorted) */
+/* i2c2_hal_lines() bits */
+#define I2C2J_LINE_SDA         0x01u
+#define I2C2J_LINE_SCL         0x02u
 
 /* the chip's profile: 50 % (start duty 120) at the start temperature, then
  * 2 * step duty per degC up to 240, step = ceil(120 / (full - start) / 2)
@@ -91,11 +116,27 @@ typedef struct {
   uint8_t  temp[2];          /* raw MAX6615 temperature bytes (1 degC/LSB) */
   uint8_t  duty_now;         /* MAX6615 reg 0x0D */
   uint8_t  duty_auto;        /* last 0x0D read while the chip was in automatic mode */
+  uint8_t  tach;             /* 20009: last 0x18 read (the FAN_DUTY job alternates 0x0D / 0x18) */
+  uint8_t  tach_new;         /* set on each good tach read; the glue clears it */
+  uint8_t  fan_alt;          /* FAN_DUTY job: 0 = next read is 0x0D, 1 = 0x18 */
   uint16_t bat_a_soc;        /* SBS word 0x0D, low byte first (as before) */
   uint8_t  bat_a_new;        /* set on each good read; the glue clears it */
   i2c2j_count_t cnt[I2C2J_JOBS];
   uint16_t done;             /* completed transactions (15 bit) */
-  uint16_t recoveries;       /* bus clears after a timeout (15 bit) */
+  uint16_t recoveries;       /* bus clears, every cause (15 bit) */
+  /* 20009: 15-bit totals and bus health (regs 101..107) */
+  uint16_t err_total;        /* NACKs + collisions, all jobs */
+  uint16_t to_total;         /* step timeouts, all jobs */
+  uint16_t clears_consec;    /* bus clears for I2C2J_CONSEC_CLEAR failures in a row */
+  uint16_t clears_coll;      /* bus clears for a collision at START */
+  uint8_t  consec_fail;      /* failed jobs in a row (sat 255) */
+  uint8_t  last_rec;         /* I2C2J_REC_* of the last bus clear */
+  uint8_t  lines;            /* I2C2J_LINE_* sampled at the last START attempt */
+  uint8_t  lines_low_seen;   /* a START was held off by a low line since boot */
+  uint8_t  bat_method;       /* I2C2J_BAT_RS or I2C2J_BAT_STOPSTART */
+  uint8_t  bat_fail_run;     /* battery A failures in a row with this method */
+  uint8_t  bat_switches;     /* method switches (sat 255) */
+  uint16_t fan_age_ms;       /* ms since the last successful fan-chip transaction (saturates) */
   /* fan control */
   uint8_t  fan_floor;        /* requested floor, 0 = automatic */
   uint8_t  chip_mode;        /* I2C2J_CHIP_* */
@@ -128,6 +169,8 @@ uint8_t i2c2j_profile_duty(uint8_t t_raw);
 uint16_t i2c2j_job_counts(uint8_t job);   /* hi timeouts, lo errors (regs 205..213) */
 uint16_t i2c2j_status(void);          /* hi job+1 (0 idle), lo step (reg 201) */
 uint16_t i2c2j_fan_status(void);      /* reg 221 bits 0..4 */
+uint16_t i2c2j_bus_status(void);      /* 20009: reg 103 */
+uint8_t  i2c2j_fan_lost(void);        /* 20009: no fan-chip success for I2C2J_FAN_LOST_MS */
 
 /* hardware access, provided by the platform */
 uint8_t i2c2_hal_idle(void);          /* no SEN/RSEN/PEN/RCEN/ACKEN/TRSTAT pending */
@@ -139,11 +182,15 @@ uint8_t i2c2_hal_tx_busy(void);       /* TRSTAT */
 uint8_t i2c2_hal_nack(void);          /* ACKSTAT of the last byte sent */
 uint8_t i2c2_hal_collision(void);     /* BCL or IWCOL; clears them */
 void    i2c2_hal_start(void);
+void    i2c2_hal_restart(void);       /* 20009: RSEN = 1 */
+uint8_t i2c2_hal_rsen_busy(void);     /* 20009 */
+uint8_t i2c2_hal_lines(void);         /* 20009: I2C2J_LINE_* (1 = line high) */
 void    i2c2_hal_stop(void);
 void    i2c2_hal_tx(uint8_t b);
 void    i2c2_hal_rcen(void);
 uint8_t i2c2_hal_rx(void);
 void    i2c2_hal_ack(uint8_t nack);   /* ACKDT = nack, ACKEN = 1 */
-void    i2c2_hal_recover(void);       /* module off, 9-clock bus clear + STOP, module on */
+uint8_t i2c2_hal_recover(void);       /* module off, 9-clock bus clear + STOP, module on;
+                                         20009: returns I2C2J_REC_* (0 = both lines released) */
 
 #endif

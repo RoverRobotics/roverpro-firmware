@@ -67,7 +67,12 @@ enum {
   FWP_V_KNEE,        /* ERPM */
   FWP_KP_LO,         /* 1e-4 duty/ERPM at V_SCHED and below (0 = KP everywhere) */
   FWP_V_SCHED,       /* ERPM */
-  FWP_CL_FLAGS,      /* bit 0 slew-aware integration, bit 1 start without P (and I until edges are due) */
+  FWP_CL_FLAGS,      /* bit 0 slew-aware integration, bit 1 start without P (and I until edges are due); 20009: bit 2 stick-slip handling, bit 3 DIRO glitch rule, bit 4 thermal derate, bit 5 battery soft limit, bit 6 voltage-compensated FF, bit 7 closed loop on Timer4 time, bit 8 low-voltage derate; default 15 (bits 0..3) */
+  /* 20009.  Readback regs 252 / 254: the last two
+   * even registers, so these are the last ids a plain register can read back (a later id needs a
+   * paged readback, e.g. through reg 140 select). */
+  FWP_FLIP_RAMP,     /* open-loop flipper ramp, duty/s (was the fixed 248) */
+  FWP_BAT_ILIM_PCT,  /* battery soft limit, % of BAT_OC_TRIP (CL_FLAGS bit 5 switches it on) */
   FWP_COUNT
 };
 
@@ -81,7 +86,13 @@ enum {
 /* 20008: the 20007 table (32 values) is read the same way; ids 32.. get defaults */
 #define FWP_COUNT_V1_20007   32u
 #define FWP_LAYOUT_WORD_20007 ((FWP_LAYOUT_VERSION << 8) | FWP_COUNT_V1_20007)
+/* 20009: the 20008 table (46 values, 0x012E) is read the same way; ids 46.. get defaults */
+#define FWP_COUNT_V1_20008   46u
+#define FWP_LAYOUT_WORD_20008 ((FWP_LAYOUT_VERSION << 8) | FWP_COUNT_V1_20008)
+#define FWP_CL_FLAGS_20008_BITS 0x0003u   /* the CL_FLAGS bits a 0x012E table can hold (2.0.8: 0..3) */
 #define FWP_HAS_CL_PRECISION 1   /* 20008: ids 32..45 present */
+#define FWP_HAS_BATCH3 1         /* 20009: ids 46..47, layout 0x0130 */
+#define FWP_IS_20009 1           /* 20009 tree (host tests: the 20009-only bounds) */
 #define FWP_EE_BASE          255u   /* DEE bank 1; bank 0 holds the flipper offset */
 
 #define FWP_CMD_SELECT       241u

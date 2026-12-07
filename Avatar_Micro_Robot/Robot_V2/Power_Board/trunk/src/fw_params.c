@@ -62,6 +62,32 @@
  *  - KA 900 = tau * kV (0.05 s * 0.0184) of the unloaded jack track.
  *  - V_BREAK, KV_HI, KP_LO 0 = off (kept for the ground session).
  *  - CL_FLAGS 3 = slew-aware integration + start without P.
+ *
+ * 20009 (docs/closed-loop.md, docs/effort-limits.md, docs/parameters.md):
+ *  - TACH_FAULT_U default 150 -> 400: on concrete a loaded side needs up to
+ *    ~170 duty to break away, and 150 latched FF-only on a stall (first
+ *    ground run); 400 removed the misfire (second run).  Stored tables keep
+ *    their value.
+ *  - CL_FLAGS bit 2 SC_FL_STICK (reading hold through direction-filter
+ *    blanks, break-away kick, running-level floor, tach-fault guard on real
+ *    edge absence + retry), bit 3 SC_FL_DIRGLITCH (net-step rule: a back step
+ *    is not a reversal, InputCapture.c).
+ *  - CL_FLAGS bit 4 = thermal derate (board_health.h; drive efforts capped
+ *    above 60 degC on the fan-chip inputs).  Off by default.
+ *  - ids 46..47 appended, layout 0x012E -> 0x0130; a stored 0x012E table is
+ *    read (values keep their ids, 46..47 at defaults, MIGRATED | DIRTY).
+ *    FLIP_RAMP 248 duty/s = the fixed 20007 rate; BAT_ILIM_PCT 80 = the soft
+ *    limit at 0.8 x BAT_OC_TRIP, used only with CL_FLAGS bit 5 (off by
+ *    default; it can only lower the effort, BAT_OC_TRIP and the trip itself
+ *    are unchanged).  CL_FLAGS bit 5 battery soft limit, bit 6 voltage-
+ *    compensated feedforward, bit 7 closed loop scheduled on Timer4 time (true
+ *    100 Hz), bit 8 low-voltage derate (board_health.h); all off by default.
+ *    CL_FLAGS range 0..511.
+ *  - CL_FLAGS default 3 -> 15 (bits 2 and 3 on).  Upgrade from a 0x012E
+ *    table (2.0.8 stored 0..3): bits 2 and 3 did not exist there, so they
+ *    take the new default and the stored bits 0/1 are kept (3 -> 15,
+ *    0 -> 12, 1 -> 13, 2 -> 14).  A value stored in layout 0x0130 is kept
+ *    as it is.
  */
 #include "fw_params.h"
 
@@ -82,7 +108,7 @@ const fwp_meta_t fwp_meta[FWP_COUNT] = {
   {   333,   100,  1000 },  /* WATCHDOG_MS   */
   {   250,    50,  1000 },  /* TACH_STALE_MS */
   {   500,   100,  5000 },  /* TACH_FAULT_MS */
-  {   150,    20,  1000 },  /* TACH_FAULT_U  */
+  {   400,    20,  1000 },  /* TACH_FAULT_U  20009: was 150 (misfired on a loaded stall on the ground) */
   {     0,     0,  1023 },  /* ILIM_L        */
   {     0,     0,  1023 },  /* ILIM_R        */
   {   512,   200,   512 },  /* BAT_OC_TRIP   */
@@ -112,7 +138,9 @@ const fwp_meta_t fwp_meta[FWP_COUNT] = {
   { 14000,  1000, 32000 },  /* V_KNEE        20008 */
   {     0,     0, 10000 },  /* KP_LO         20008 */
   {     0,     0, 10000 },  /* V_SCHED       20008 */
-  {     3,     0,     3 },  /* CL_FLAGS      20008 */
+  {    15,     0,   511 },  /* CL_FLAGS      20008 (0..3, default 3); 20009: max 511 (bit 2 SC_FL_STICK, 3 SC_FL_DIRGLITCH, 4 thermal derate, 5 battery soft limit, 6 voltage-compensated FF, 7 Timer4 scheduling, 8 low-voltage derate), default 15 */
+  {   248,    50,  2000 },  /* FLIP_RAMP     20009: open-loop flipper ramp duty/s, default = the fixed 20007 rate */
+  {    80,    50,    95 },  /* BAT_ILIM_PCT  20009: soft limit at this % of BAT_OC_TRIP (only with CL_FLAGS bit 5) */
 };
 
 uint16_t fwp_val[FWP_COUNT];
@@ -239,6 +267,7 @@ void fwp_load(void)
   }
   /* 20007: the current layout, or the 20004..20006 one (same ids, fewer) */
   if (tmp[0] == FWP_LAYOUT_WORD) n = FWP_COUNT;
+  else if (tmp[0] == FWP_LAYOUT_WORD_20008) n = FWP_COUNT_V1_20008;   /* 20009 */
   else if (tmp[0] == FWP_LAYOUT_WORD_20007) n = FWP_COUNT_V1_20007;
   else if (tmp[0] == FWP_LAYOUT_WORD_20004) n = FWP_COUNT_V1_20004;
   else {
@@ -249,8 +278,8 @@ void fwp_load(void)
     fwp_status |= FWP_S_EE_FAIL;
     goto out;
   }
-  if (tmp[0] != (n == FWP_COUNT ? FWP_LAYOUT_WORD : n == FWP_COUNT_V1_20007 ? FWP_LAYOUT_WORD_20007
-                                                                          : FWP_LAYOUT_WORD_20004)) {   /* changed between the two reads */
+  if (tmp[0] != (n == FWP_COUNT ? FWP_LAYOUT_WORD : n == FWP_COUNT_V1_20008 ? FWP_LAYOUT_WORD_20008
+                 : n == FWP_COUNT_V1_20007 ? FWP_LAYOUT_WORD_20007 : FWP_LAYOUT_WORD_20004)) {   /* changed between the two reads */
     fwp_status |= FWP_S_EE_FAIL;
     goto out;
   }
@@ -264,9 +293,17 @@ void fwp_load(void)
     if (tmp[1 + FWP_SP_ACCEL] == 0u) tmp[1 + FWP_SP_ACCEL] = fwp_meta[FWP_SP_ACCEL].def;
     if (tmp[1 + FWP_SP_DECEL] == 0u) tmp[1 + FWP_SP_DECEL] = fwp_meta[FWP_SP_DECEL].def;
   }
-  if (n != FWP_COUNT) {
-    /* 20008: the old KP default goes with the old single-period estimate */
+  if (n < FWP_COUNT_V1_20008) {
+    /* 20008: the old KP default goes with the old single-period estimate.
+     * 20009: only for tables older than 20008 -- a 20008 table's KP
+     * (150 is a legitimate choice there, see the ROS 2 driver configuration) is kept */
     if (tmp[1 + FWP_KP] == 150u) tmp[1 + FWP_KP] = fwp_meta[FWP_KP].def;
+  }
+  if (n == FWP_COUNT_V1_20008) {
+    /* 2.0.9: CL_FLAGS bits 2 and 3 did not exist in a 0x012E table (2.0.8 accepted 0..3), so no stored
+     * value chose them: they take the 2.0.9 default (on), the stored bits 0 and 1 are kept.  The 2.0.8
+     * default 3 becomes 15; a table saved in layout 0x0130 keeps whatever it holds. */
+    tmp[1 + FWP_CL_FLAGS] |= (uint16_t)(fwp_meta[FWP_CL_FLAGS].def & ~FWP_CL_FLAGS_20008_BITS);
   }
   for (i = 0; i < n; i++) {
     if (tmp[1 + i] < fwp_meta[i].min || tmp[1 + i] > fwp_meta[i].max) {

@@ -58,6 +58,13 @@ Description: Run this function in the main loop to reset any periods if they
   have timed out.
 *******************************************************************************/
 void IC_UpdatePeriods(void);
+/* 20009: direction-filter diagnostics and the one-edge DIRO glitch rule */
+uint16_t IC_dir_changes(const kICModule module);
+uint16_t IC_dir_glitches(const kICModule module);
+void IC_set_dir_glitch_tol(uint8_t on);
+void IC_set_sp_diro(const kICModule module, uint8_t diro);   // 20009
+uint32_t IC_edge_age_t4(const kICModule module);   /* Timer4 ticks since any edge; not reset by the stale timeout */
+uint16_t IC_pos(const kICModule module);           /* 20009: net hall steps (+ DIRO 0, - DIRO 1), wraps */
 
 
 /*******************************************************************************

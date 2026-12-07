@@ -5,17 +5,47 @@ motors and the flipper motor, measures their speed and current, switches the pow
 talks to the batteries and the fan controller over I2C/SMBus, and takes commands from the robot computer over a serial
 link.
 
-This branch, `release/2.1`, carries the 2.0.x line of the power-board firmware (builds 20002 to 20008) with its full
+**The current release is 2.0.9 (BuildNO 20009), the recommended build.** It adds smooth slow driving and slow turns
+on the ground in firmware closed loop, a checked fan start-up and a more robust I2C bus and serial link
+([release note](release/notes/v2.0.9.md)). What changed since 2.0.0, the last release before this line, is in
+[docs/compare-2.0.0-to-2.0.9.md](docs/compare-2.0.0-to-2.0.9.md); how 2.0.9 was developed and tested is in
+[docs/development-2.0.9.md](docs/development-2.0.9.md).
+
+This branch, `release/2.1`, carries the 2.0.x line of the power-board firmware (builds 20002 to 20009) with its full
 history, a reproducible build, host tests and CI. Older code (1.0.x, 2.0.0 and the other boards of the original Avatar
 robot) is kept as it was.
 
 > [!IMPORTANT]
 > Firmware 2.0.3 and later must be used with a ROS 2 driver that recognises them (capability handshake on registers
 > 1, 40 and 84, parameter layout check on register 102). With an older driver, track speed reads at half its value and
-> battery data is invalid. See [Firmware and driver compatibility](#firmware-and-driver-compatibility).
+> battery data is invalid. See [ROS 2 driver compatibility](#ros-2-driver-compatibility).
+
+## Upgrading
+
+**Coming from the public v1.0.9 or v2.0.0 releases?** Read
+[docs/upgrading-to-2.0.9.md](docs/upgrading-to-2.0.9.md) first. A PICkit flash erases the flipper angle offset (the
+only thing those builds store), so note the flipper's reference pose before flashing and recalibrate the flipper
+afterwards. Nothing else needs migrating. (The guide is based on the firmware sources and the release images; not
+yet confirmed on a robot.)
+
+## What the firmware does
+
+- **Drive:** two track motors, open loop (track bytes = duty) or firmware closed loop (track bytes = speed setpoints;
+  feedforward + PI per side every 10 ms on a multi-edge tach estimate, with low-speed stick-slip handling in 2.0.9).
+- **Flipper:** open-loop drive with a ramp, angle from two potentiometers, stored angle offset and calibration.
+- **Power:** switches the power bus between the two battery packs, reads the packs over SMBus, protects them with a
+  battery over-current trip, back-off and latch.
+- **Fan and temperatures:** sets up the fan controller (MAX6615) at start-up, reads temperatures and the fan duty,
+  and raises the fan duty while driving a warm robot or on a host request.
+- **Host link:** 7-byte frames over a 57600 baud serial link, a comms watchdog, armed (3-frame) commands, register
+  reads for telemetry and diagnostics, and a stored, bounded parameter table.
+- **Identity:** every build since 2.0.3 reports its BuildNO, version, source hash and build date, so a host can
+  tell exactly which source a board runs.
 
 ## Contents
 
+- [Upgrading](#upgrading)
+- [What the firmware does](#what-the-firmware-does)
 - [Releases](#releases)
 - [Repository layout](#repository-layout)
 - [Power-board source files](#power-board-source-files)
@@ -24,32 +54,54 @@ robot) is kept as it was.
 - [Serial protocol](#serial-protocol)
 - [Control modes](#control-modes)
 - [Changing the firmware safely](#changing-the-firmware-safely)
-- [Firmware and driver compatibility](#firmware-and-driver-compatibility)
+- [ROS 2 driver compatibility](#ros-2-driver-compatibility)
 - [Troubleshooting](#troubleshooting)
 - [Further documentation](#further-documentation)
 
 ## Releases
 
-Hex files are attached to the GitHub releases of this repository, not committed. Every release has a manifest with
+Hex files are attached to the GitHub releases of this repository, not committed (the only committed hexes of the
+2.0.x line are the 2.0.9 development images, kept as history, see below). Every release has a manifest with
 its BuildNO, source hash and md5, and every line of [release/builds.txt](release/builds.txt) can be rebuilt
 byte-for-byte from its commit (`./build.sh verify-all`, also run by CI).
 
-Each version has a tag (`v2.0.2` … `v2.0.8-rc2`) on the commit that holds exactly its source. The 2.0.x history
+Each version has a tag (`v2.0.2` … `v2.0.9`) on the commit that holds exactly its source. The 2.0.x history
 was merged into `release/2.1` as one commit (#36), so the per-build commits, with what changed and why in each
 message, are read through the tags: `git log v2.0.8-rc2`, `git show v2.0.5`, `git diff v2.0.6 v2.0.7`.
 
-| Version | BuildNO | Summary |
-|---|---|---|
-| 2.0.8-rc2 | 20008 | Speed estimate start-up fix. **Recommended 2.0.x build.** |
-| 2.0.8-rc1 | 20008 | Closed-loop precision (multi-edge speed estimate, feedforward terms). Superseded by rc2. |
-| 2.0.7 | 20007 | I2C2 jobs (fan, temperatures, battery A), fan floor, battery-overcurrent back-off, time-based ramp |
-| 2.0.6 | 20006 | Init gate (reg 154), fast reset, flipper offset as a parameter |
-| 2.0.5 | 20005 | Watchdog-safe start-up, checked parameter load, data-EEPROM fixes |
-| 2.0.4 | 20004 | Closed-loop speed control v2, parameter table |
-| 2.0.3 | 20003 | Serial link hardening, tach fixes, identity registers |
-| 2.0.2 | 20002 | Shipped baseline (1.0.9 + build fixes + flipper fix) |
+| Version | BuildNO | Build date | Source hash | Status | Summary |
+|---|---|---|---|---|---|
+| **2.0.9** | 20009 | 2026-12-07 | `0abbf2e6` | **Recommended** | Low-speed stick-slip handling (on by default), fan start-up, I2C and serial-link robustness, effort caps (opt-in) |
+| 2.0.8-rc2 | 20008 | 2026-11-23 | `c1baf576` | Previous build; safe rollback target | Speed estimate start-up fix |
+| 2.0.8-rc1 | 20008 | 2026-11-23 | `891ec7d0` | Superseded by rc2 | Closed-loop precision (multi-edge speed estimate, feedforward terms) |
+| 2.0.7 | 20007 | 2026-11-23 | `5c3ef2ae` | Superseded | I2C2 jobs (fan, temperatures, battery A), fan floor, battery-overcurrent back-off, time-based ramp |
+| 2.0.6 | 20006 | 2026-11-20 | `9e2b112c` | Superseded | Init gate (reg 154), fast reset, flipper offset as a parameter |
+| 2.0.5 | 20005 | 2026-11-20 | `0242d8b9` | Superseded | Watchdog-safe start-up, checked parameter load, data-EEPROM fixes |
+| 2.0.4 | 20004 | 2026-11-19 | `94f00458` | Superseded | Closed-loop speed control v2, parameter table |
+| 2.0.3 | 20003 | 2026-11-19 | `6a69e4ac` | Superseded | Serial link hardening, tach fixes, identity registers |
+| 2.0.2 | 20002 | – (no date register) | – | Shipped baseline | 1.0.9 + build fixes + the 2.0.0 flipper angle fix; rebuilds byte-identical to the shipped hex (`./build.sh repro`) |
 
-What changed in each build, and why, is in [CHANGELOG.md](CHANGELOG.md). The next build is in progress.
+The build date (registers 80/82) and source hash (registers 76/78) identify the published image; the md5 of each hex
+is in [release/builds.txt](release/builds.txt) and in its release note. 2.0.8-rc1 and rc2 share BuildNO 20008: tell
+them apart by the source hash.
+
+**Why 2.0.9 is recommended.** Besides the host tests, the release image was checked on a test robot: identity, a
+clean power-cycle start, the start-up fan burst, closed-loop in-place turns on concrete, and teleoperation with the
+ROS 2 driver in firmware closed loop. Its control code, identical in the last development image, also passed slow
+turns on concrete and a rubber mat and tape-measured distance, straightness, stopping and turn tests
+([docs/development-2.0.9.md](docs/development-2.0.9.md)). Known limitations are listed in the
+[release note](release/notes/v2.0.9.md#open).
+
+Release notes: [v2.0.9](release/notes/v2.0.9.md), [v2.0.8-rc2](release/notes/v2.0.8-rc2.md),
+[v2.0.8-rc1](release/notes/v2.0.8-rc1.md), [v2.0.7](release/notes/v2.0.7.md), [v2.0.6](release/notes/v2.0.6.md),
+[v2.0.5](release/notes/v2.0.5.md), [v2.0.4](release/notes/v2.0.4.md), [v2.0.3](release/notes/v2.0.3.md).
+
+What changed in each build, and why, is in [CHANGELOG.md](CHANGELOG.md).
+
+**Development images.** The 14 development images built on the way to 2.0.9 are kept as history in
+[release/dev-2.0.9](release/dev-2.0.9/README.md) (`dev.1` … `dev.14`, with checksums, stage and known problems). They
+are not for normal use, cannot be rebuilt from this repository and are not in `release/builds.txt`; do not flash them
+on robots in service.
 
 A board reports what it runs: register 40 = BuildNO, registers 72/74 = version, 76/78 = source hash, 80/82 = build
 date. Match the source hash with the release manifest to know exactly which source a board runs.
@@ -66,6 +118,7 @@ date. Match the source hash with the release manifest to know exactly which sour
 | `tools/hosttest/` | Host tests: the firmware's own C code compiled with gcc, ASan and UBSan |
 | `tools/*.py`, `tools/shipped_plib_i2c_shim.s` | Hex checks and image comparison tools; the plib I2C machine code of the shipped image |
 | `release/builds.txt`, `release/notes/` | Release table (BuildNO, date, source hash, md5) and release notes |
+| `release/dev-2.0.9/` | The 2.0.9 development images with manifests: history only, not for use, not reproducible from this repository |
 | `docs/` | Design notes: registers, parameters, closed loop, start-up, battery overcurrent, fan |
 | `.github/workflows/ci.yml` | CI: host tests, ShellCheck, firmware build and reproducibility checks |
 
@@ -118,6 +171,16 @@ cd roverpro-firmware
 | `./build.sh verify-all` | Rebuilds every release in `release/builds.txt` from its commit |
 | `./build.sh hexcheck out/firmware-NNNNN.hex` | Record checksums, memory ranges, BuildNO and parameter layout of a built hex |
 
+**Verifying a release hex.** To check that a published `firmware-20009.hex` is exactly the 2.0.9 source:
+
+```bash
+git checkout v2.0.9
+./build.sh check          # rebuilds the tree as 2.0.9 and compares the md5 with release/builds.txt
+./build.sh verify-all     # optional: rebuilds every release in release/builds.txt from its commit
+md5sum firmware-20009.hex # must be 93527f4bc6c87ca2cd999647c1b7922c (the hex has CRLF line endings)
+tools/hosttest/run_tests.sh   # host tests (gcc with ASan/UBSan; no Docker needed)
+```
+
 Notes:
 
 - **Toolchain.** MPLAB XC16 v1.24 in Free mode: the version `firmware.mcp` names and the last one with the legacy
@@ -131,10 +194,11 @@ Notes:
   MPLAB IDE) reports BuildNO 29999 and sets the "uncontrolled build" flag in register 92.
 - **Reserved BuildNOs.** 10009, 20001 and every BuildNO already released are refused by the build, so a new build
   needs a new version number.
-- **The release hexes were rebuilt from this repository.** The images first flashed on test robots during development
-  had the same machine code, but comments in the source that named internal paths were rewritten for this
-  repository, so their source hashes (registers 76/78) differ from the published releases. Each release note lists
-  both.
+- **The release hexes were rebuilt from this repository.** For 2.0.3 to 2.0.8 the images first flashed on test
+  robots during development had the same machine code, but comments in the source that named internal paths were
+  rewritten for this repository, so their source hashes (registers 76/78) differ from the published releases. Each
+  release note lists both. From 2.0.9 the comments are rewritten before the release build, so the published image is
+  the release image; development images of 2.0.9 also reported BuildNO 20009, with other source hashes.
 
 ## Flashing
 
@@ -142,6 +206,16 @@ The hex is an application image linked for the bootypic layout; it also runs on 
 
 **PICkit (MPLAB IPE):** device PIC24FJ256GB106, board powered by the robot (not by the PICkit), load the hex,
 Program, then power-cycle the robot.
+
+**Bootloader (bootypic):** expected to keep the stored parameters and the flipper offset, because the board side
+erases only the pages the host tool asks for. **Not verified:** the host tool's behaviour has not been checked, so do
+not rely on it. Boards on 1.0.9 or 2.0.0 have no bootloader in their image; upgrade them with a PICkit
+([docs/upgrading-to-2.0.9.md](docs/upgrading-to-2.0.9.md)).
+
+> [!NOTE]
+> TODO (maintainers): step-by-step bootloader flashing instructions (host tool, port, how to enter the bootloader,
+> how to confirm) are not yet documented in this repository. Until they are, use the PICkit procedure above and
+> restore the parameters and the flipper offset as described below.
 
 > [!WARNING]
 > Programming with a PICkit erases the data-EEPROM emulation area: **saved parameters and the flipper angle offset
@@ -153,8 +227,19 @@ After flashing, check the board answers with the expected identity: register 40 
 hash) must match the release manifest. On 2.0.6 and later wait for register 154 = 0x00FF (ready) before reading
 anything else.
 
-Keep the previous hex at hand to roll back. Moving between builds keeps the stored parameter table only when the
-newer build can migrate it (each build since 2.0.7 migrates the tables of earlier 2.0.x builds).
+### Rolling back
+
+Keep the previous hex at hand (for 2.0.9: `firmware-20008.hex` of 2.0.8-rc2) and flash it the same way. Moving
+between builds keeps the stored parameter table only when the newer build can migrate it (each build since 2.0.7
+migrates the tables of earlier 2.0.x builds); an older build does not read a newer layout:
+
+- **2.0.9 → 2.0.8-rc2 is safe.** 2.0.8 rejects the 2.0.9 parameter table (layout 0x0130), runs on its own defaults
+  and flags it in telemetry (register 104 LAYOUT_FAIL, register 112 bit 11). The table stays stored: settings saved
+  under 2.0.9 come back when 2.0.9 is flashed again, unless a save (cmd 244) was done on 2.0.8.
+- A PICkit flash in either direction erases the table and the flipper offset (see the warning above).
+- After a rollback, use a driver setting that suits the older build (see
+  [ROS 2 driver compatibility](#ros-2-driver-compatibility)): with `control_mode: auto` the driver selects open loop on
+  2.0.8 and older by itself.
 
 ## Serial protocol
 
@@ -176,6 +261,8 @@ board -> host   FD  reg  hi  lo  cs            cs = 255 - (reg + hi + lo) % 255,
 | 10 | reg | read register `reg`; the board answers with a reply frame |
 | 20 | 0..240 | fan floor for 10 s (2.0.7+); 0 releases |
 | 230 | – | reset the board (armed: 3 identical frames, motors 125) |
+| 235 | 0xC3 | 2.0.9, bench only: inject one battery trip while the test hook is unlocked (3 identical frames) |
+| 236 | 0x3C | 2.0.9, bench only: unlock the battery-trip test hook for 60 s (armed) |
 | 240 | 0 / 1 | open loop / firmware closed loop (armed) |
 | 241, 242, 243 | id, hi, lo | write a parameter (three consecutive frames, motors 125) |
 | 244 | 0xA5 | save parameters to data EEPROM (armed) |
@@ -212,7 +299,8 @@ switches the bridges off (with the back-off described in [docs/battery-overcurre
 5. **Mind the limits of the chip:**
    - The code is built at `-O0` with the small code model: calls and branches reach ±32 K words. When the image
      grows, the link fails (never silently) with a relocation error; `tools/branchscan.py` shows the tightest branches.
-     Files whose calls go out of range can be compiled with `-mlarge-code` (`LARGE_CODE_FILES`).
+     Files whose calls go out of range are compiled with `-mlarge-code`: list their names in the trunk's
+     `large_code.txt` (the build reads it; 2.0.9 is the first build that needs it).
    - The main loop and the 1 kHz tick must stay short: the motor control loop runs every 10 ms on a polled tick, and
      a long pass delays it (register 134 shows the longest loop interval).
    - Data EEPROM: every full parameter save costs flash wear; the table keeps a layout word and a CRC. When you add
@@ -222,7 +310,7 @@ switches the bridges off (with the back-off described in [docs/battery-overcurre
 6. **Test on a robot on a jack before the ground**, with the previous hex at hand, and only then release. Update
    `CHANGELOG.md`, add a line to `release/builds.txt` and a note in `release/notes/`.
 
-## Firmware and driver compatibility
+## ROS 2 driver compatibility
 
 | Firmware | BuildNO | Driver needed |
 |---|---|---|
@@ -231,11 +319,22 @@ switches the bridges off (with the back-off described in [docs/battery-overcurre
 | 2.0.3 – 2.0.6 | 20003 – 20006 | Driver with the capability handshake (registers 1, 40, 84) |
 | 2.0.7 | 20007 | As above, plus parameter layout 0x0120 and speed telemetry scale (register 245) |
 | 2.0.8 | 20008 | As above, plus parameter layout 0x012E (ids 32–45) |
+| 2.0.9 | 20009 | As above, plus parameter layout 0x0130 (ids 46–47), `CL_FLAGS` 0–511 (default 15) and the registers listed in [docs/registers.md](docs/registers.md) (no new capability bit: detect by BuildNO) |
 
-The driver update for 2.0.3 and later is being prepared in the Rover Robotics ROS 2 driver
-([roverrobotics_ros2](https://github.com/RoverRobotics/roverrobotics_ros2)). Until it is released, robots on the
-published driver should stay on 1.0.9/2.0.0. The handshake a driver should use is described in
-[docs/registers.md](docs/registers.md#identifying-the-firmware).
+The driver update for 2.0.3 and later, including 2.0.9, is being prepared in the Rover Robotics ROS 2 driver
+([roverrobotics_ros2](https://github.com/RoverRobotics/roverrobotics_ros2), ROS 2 Jazzy, branch `jazzy`). Until it
+is released, robots on the published driver should stay on 1.0.9/2.0.0. The handshake a driver should use is
+described in [docs/registers.md](docs/registers.md#identifying-the-firmware).
+
+With that driver (`config/pro_config.yaml`):
+
+- **`control_mode: auto`** (the shipped value) selects the **firmware closed loop on 2.0.9** (parameter layout
+  0x0130) and **open loop on 2.0.8 and older**. It is decided each time the board's layout is read, with the motors
+  neutral; the switch is the armed cmd 240. The board itself still boots in open loop. `open_loop`,
+  `host_closed_loop` and `firmware_closed_loop` can be set explicitly instead.
+- **`CL_FLAGS` 15** is written on 2.0.9 boards (the firmware default too), so the low-speed handling is on; on 2.0.8
+  the driver keeps 3.
+- The driver logs the firmware identity at start-up and reports it in `/diagnostics`.
 
 ## Troubleshooting
 
@@ -253,12 +352,17 @@ published driver should stay on 1.0.9/2.0.0. The handshake a driver should use i
 ## Further documentation
 
 - [CHANGELOG.md](CHANGELOG.md): every build, the problems found, the evidence and the fix
+- [release/notes/](release/notes/): one release note per build, with its identity, driver needs and upgrade notes
+- [docs/upgrading-to-2.0.9.md](docs/upgrading-to-2.0.9.md): upgrading from 1.0.9 or 2.0.0, flipper recalibration
+- [docs/compare-2.0.0-to-2.0.9.md](docs/compare-2.0.0-to-2.0.9.md): what changed between 2.0.0 and 2.0.9, by area
+- [docs/development-2.0.9.md](docs/development-2.0.9.md): how 2.0.9 was developed, tested and measured
 - [docs/registers.md](docs/registers.md): register map and firmware identification
 - [docs/parameters.md](docs/parameters.md): parameter table, write/save protocol, storage
-- [docs/closed-loop.md](docs/closed-loop.md): speed controller, speed estimate, the 2.0.8 start-up fix
+- [docs/closed-loop.md](docs/closed-loop.md): speed controller, speed estimate, the 2.0.8 start-up fix, 2.0.9 low-speed handling
 - [docs/startup-and-reset.md](docs/startup-and-reset.md): start-up sequence, the "parameters read 0" investigation, init gate
 - [docs/battery-overcurrent.md](docs/battery-overcurrent.md): trip, back-off, latch, logging
 - [docs/fan-and-i2c2.md](docs/fan-and-i2c2.md): fan controller, I2C2 job engine
+- [docs/effort-limits.md](docs/effort-limits.md): thermal, battery and low-voltage effort caps (2.0.9)
 - [docs/build.md](docs/build.md): how the reproducible build was established
 
 ## License

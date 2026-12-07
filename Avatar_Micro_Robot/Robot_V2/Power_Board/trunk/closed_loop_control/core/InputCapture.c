@@ -63,6 +63,133 @@ static volatile uint32_t time = 0;  // running number of timer3 ticks
 static volatile uint8_t edge_seen[MAX_NUM_IC_PINS] = {0};
 // 20008: capture times of the edges accepted as periods (drive tachs only)
 static volatile sc_ring_t edge_ring[2];
+// 20009 (docs/closed-loop.md): direction-filter
+// diagnostics and the optional one-edge DIRO glitch rule (drive tachs only).
+//  ic_dir_changes: DIRO changes seen by the ISR (each one blanks the period
+//                  for STALL_PROTECTION_CYCLES edges), wraps
+//  ic_dir_glitches: DIRO changes that lasted one edge and were treated as a
+//                  glitch (only with ic_dir_glitch_tol), wraps
+//  ic_dir_glitch_tol: set by the main loop from CL_FLAGS bit 3 (SC_FL_DIRGLITCH)
+//  ic_dir_pend/_t: an edge whose DIRO differs, held until the next edge shows
+//                  whether the change is real (2 edges) or a glitch (1 edge)
+static volatile uint16_t ic_dir_changes[2] = {0, 0};
+static volatile uint16_t ic_dir_glitches[2] = {0, 0};
+static volatile uint8_t  ic_dir_glitch_tol = 0;
+static volatile uint8_t  ic_dir_pend[2] = {0, 0};
+static volatile uint16_t ic_dir_pend_t[2] = {0, 0};
+// 20009: Timer4 ticks since the last edge of any kind (filtered ones too),
+// NOT reset by the stale timeout as elapsed_times[] is; saturates.  Main loop only.
+static uint32_t ic_edge_age[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+// 20009:
+//  ic_pos:       net hall steps, +1 per edge with DIRO 0, -1 per edge with DIRO 1, every
+//                edge (filtered ones too); wraps.  A rocking (chattering) rotor nets 0, so
+//                the controller's progress guard sees only real travel.  ISR writes, main
+//                loop reads (16-bit, atomic).
+//  ic_prog_seen: set by the ISR on a net-step progress edge (CL_FLAGS bit 3 only)
+//  ic_prog_age:  Timer4 ticks since the last progress edge, saturates; main loop only.
+//                With bit 3 a side that only rocks keeps resetting elapsed_times[], so
+//                the stale timeout never fired and the 16-bit ring age in sc_est wrapped
+//                after 1.05 s (an old full-speed reading came back every 1.05 s).  The
+//                stale timeout now also runs on this age (bit 3 only).
+#define IC_POS 1                  // 20009 (host tests: the ISR has the position count)
+// 20009: interrupts off / on around a short main-loop test-and-write (IC_UpdatePeriods).
+// DISI covers priorities 1..6 (the IC ISRs); DISICNT = 0 ends it, as in IC_edges.  Host
+// builds of the extracted code (tools/hosttest) have no interrupts.
+#if defined(__XC16__) || defined(__C30__)
+#define IC_IRQ_HOLD()    __builtin_disi(0x3FFF)
+#define IC_IRQ_RELEASE() (DISICNT = 0)
+#else
+#define IC_IRQ_HOLD()
+#define IC_IRQ_RELEASE()
+#endif
+static volatile uint16_t ic_pos[2] = {0, 0};
+static volatile uint8_t  ic_prog_seen[2] = {0, 0};
+static uint32_t ic_prog_age[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+
+// 20009: an edge in the measured direction, outside the filter: the
+// accepted-period path of the ISRs, shared so the glitch rule can replay a
+// held edge.  ISR context only.
+static void ic_edge_accept(uint8_t i, uint16_t current_value, uint16_t *last_value) {
+  unsigned int newvalue;
+  if (*last_value < current_value) newvalue = (current_value - *last_value);
+  else newvalue = ((UINT_MAX - *last_value) + current_value);
+  if (newvalue == 0) newvalue = UINT_MAX;
+  ic_prog_seen[i] = 1;                                 // 20009
+  if (periods[i] == UINT_MAX - 1) { periods[i] = UINT_MAX; sc_ring_reset(&edge_ring[i]); sc_ring_push(&edge_ring[i], current_value); }
+  else { periods[i] = newvalue; sc_ring_push(&edge_ring[i], current_value); }
+  *last_value = current_value;
+}
+
+// 20009 (docs/closed-loop.md): the net-step rule, CL_FLAGS
+// bit 3 (SC_FL_DIRGLITCH).  Each TACHO edge is one hall transition and DIRO is the
+// direction of that transition (A3931), so on the ground a loaded, slowly turning
+// motor that rocks back and forth gives extra edge pairs close together: one
+// against the travel direction, one back.  A "one-edge glitch" rule in a development
+// image accepted both as forward periods (two short intervals -> readings of 3 m/s on a test robot),
+// and the 20008 filter blanked 5 edges per flicker (readings of 0).  Here an edge
+// against the measured direction is a step back; the next edges in the measured
+// direction cancel those steps first and give no interval.  Only an edge that is
+// real progress gives an interval, measured from the last progress edge, so an
+// interval that spans a rock counts exactly one net step.  A reversal is believed
+// after ic_rev_n() net steps against the measured direction (fewer when the
+// setpoint asks for that direction).  Returns 1 when the edge was handled here
+// (always, with the rule on); 0 = 20008 logic.
+//  ic_back:    net steps against the measured direction, not cancelled yet
+//  ic_sp_diro: the DIRO level the setpoint asks for, 0xFF = none (main loop)
+static volatile uint8_t ic_back[2] = {0, 0};
+static volatile uint8_t ic_sp_diro[2] = {0xFF, 0xFF};
+// 20009: after a reversal the first progress
+// edges give no interval, only a new reference.  The rotor's first steps after a
+// reversal are faster than the track (gear lash): on the ground the first reading
+// after 12 of 88 reversal starts was 0.11..0.15 m/s at a 0.06 m/s setpoint, never
+// with the 20008 filter (5 blanked edges).  Two reversal edges + 3 skipped = the
+// first interval from the 6th edge, as the 20008 filter (7th).
+//  ic_skip: progress edges still to skip after the last reversal
+#define IC_REV_SKIP         3
+static volatile uint8_t ic_skip[2] = {0, 0};
+#define IC_REV_N_SP_AGREES  2   // the setpoint asks for the new direction
+#define IC_REV_N_NO_SP      3   // no setpoint
+#define IC_REV_N_SP_AGAINST 6   // the setpoint still asks for the old direction
+static uint8_t ic_rev_n(uint8_t i, int dir) {
+  uint8_t s = ic_sp_diro[i];
+  if (s == 0xFF) return IC_REV_N_NO_SP;
+  return (uint8_t)((int)s == dir ? IC_REV_N_SP_AGREES : IC_REV_N_SP_AGAINST);
+}
+static uint8_t ic_dir_glitch(uint8_t i, int dir, int prot, uint16_t current_value, uint16_t *last_value) {
+  (void)prot;
+  if (!ic_dir_glitch_tol) { ic_back[i] = 0; ic_dir_pend[i] = 0; ic_skip[i] = 0; return 0; }
+  if (dir == measuredMotorDirection[i]) {
+    if (ic_back[i]) {                // the rotor comes back: no interval
+      ic_back[i]--;
+      ic_dir_glitches[i]++;          // reg 249/251 hi: rock edges cancelled
+      return 1;
+    }
+    if (ic_skip[i]) {                // progress right after a reversal: reference only
+      ic_skip[i]--;
+      ic_prog_seen[i] = 1;           // travel in the new direction (no interval yet)
+      periods[i] = UINT_MAX;
+      *last_value = current_value;
+      sc_ring_reset(&edge_ring[i]);
+      sc_ring_push(&edge_ring[i], current_value);
+      return 1;
+    }
+    ic_edge_accept(i, current_value, last_value);   // progress
+    return 1;
+  }
+  if (ic_back[i] == 0u) ic_dir_changes[i]++;        // reg 249/251 lo: rocks / reversals started
+  if (ic_back[i] < 255u) ic_back[i]++;
+  if (ic_back[i] >= ic_rev_n(i, dir)) {             // a real reversal
+    measuredMotorDirection[i] = dir;
+    ic_back[i] = 0;
+    ic_prog_seen[i] = 1;
+    ic_skip[i] = IC_REV_SKIP;
+    periods[i] = UINT_MAX;
+    *last_value = current_value;
+    sc_ring_reset(&edge_ring[i]);
+    sc_ring_push(&edge_ring[i], current_value);
+  }
+  return 1;
+}
 
 /*---------------------------Test Harness-------------------------------------*/
 #ifdef TEST_INPUT_CAPTURE
@@ -102,6 +229,8 @@ void IC1_ISR(void) {
   
 	// handle rollover, remove old 
   int recentMotorDirReading = M1_DIRO;
+  if (recentMotorDirReading) ic_pos[0]--; else ic_pos[0]++;   // 20009: net hall steps
+  if (ic_dir_glitch(0, recentMotorDirReading, protectionTimeout, current_value, &last_value)) return;   // 20009
   if(recentMotorDirReading == measuredMotorDirection[0] && protectionTimeout==0){
     
     unsigned int newvalue = UINT_MAX;
@@ -121,7 +250,7 @@ void IC1_ISR(void) {
   }
   else{
     // direction change: 5-edge filter; filtered edge: count down
-    if(recentMotorDirReading != measuredMotorDirection[0]) protectionTimeout = STALL_PROTECTION_CYCLES;
+    if(recentMotorDirReading != measuredMotorDirection[0]) { protectionTimeout = STALL_PROTECTION_CYCLES; ic_dir_changes[0]++; }  // 20009: counted
     else protectionTimeout--;
     periods[0]= UINT_MAX;
     // 20008 rc2: this edge becomes the reference for the next interval.
@@ -148,6 +277,8 @@ void IC2_ISR(void) {
 
   // handle rollover, remove old
   int recentMotorDirReading = M2_DIRO;
+  if (recentMotorDirReading) ic_pos[1]--; else ic_pos[1]++;   // 20009: net hall steps
+  if (ic_dir_glitch(1, recentMotorDirReading, protectionTimeout, current_value, &last_value)) return;   // 20009
   if(recentMotorDirReading == measuredMotorDirection[1] && protectionTimeout==0){
     
     unsigned int newvalue = UINT_MAX;
@@ -163,7 +294,7 @@ void IC2_ISR(void) {
     last_value = current_value;
   }
   else{
-    if(recentMotorDirReading != measuredMotorDirection[1]) protectionTimeout = STALL_PROTECTION_CYCLES;
+    if(recentMotorDirReading != measuredMotorDirection[1]) { protectionTimeout = STALL_PROTECTION_CYCLES; ic_dir_changes[1]++; }  // 20009: counted
     else protectionTimeout--;
     periods[1] = UINT_MAX;
     last_value = current_value;     // 20008 rc2: as in IC1_ISR
@@ -344,6 +475,25 @@ void IC_edges(const kICModule module, sc_edges_t *e) {
   DISICNT = 0;                     // interrupts back on
 }
 
+// 20009: direction-filter diagnostics (regs 249/251) and the glitch rule switch
+uint16_t IC_dir_changes(const kICModule module) { return module <= kIC02 ? ic_dir_changes[module] : 0u; }
+uint16_t IC_dir_glitches(const kICModule module) { return module <= kIC02 ? ic_dir_glitches[module] : 0u; }
+// 20009: on a change (CL_FLAGS bit 3 written) both sides restart
+// their reading: the bit-3 stale test runs only with the tolerance on, so a reading taken
+// under it could otherwise linger up to ~0.7 s after 11 -> 3 on a rocking side
+void IC_set_dir_glitch_tol(uint8_t on) {
+  uint8_t v = on ? 1u : 0u, i;
+  if (v == ic_dir_glitch_tol) return;
+  IC_IRQ_HOLD();
+  ic_dir_glitch_tol = v;
+  for (i = 0; i < 2; i++) { periods[i] = UINT_MAX - 1; sc_ring_reset(&edge_ring[i]); }
+  IC_IRQ_RELEASE();
+}
+// 20009: the DIRO level the setpoint asks for (0/1), 0xFF = none; main loop, 8-bit store
+void IC_set_sp_diro(const kICModule module, uint8_t diro) { if (module <= kIC02) ic_sp_diro[module] = diro; }
+uint32_t IC_edge_age_t4(const kICModule module) { return module <= kIC02 ? ic_edge_age[module] : 0xFFFFFFFFu; }
+uint16_t IC_pos(const kICModule module) { return module <= kIC02 ? ic_pos[module] : 0u; }   // 20009
+
 int MotorDirection(int Channel){
   return measuredMotorDirection[Channel];
 }
@@ -370,8 +520,25 @@ void IC_UpdatePeriods(void) {
     if (edge_seen[i]) {            // F4: edge since last pass -> restart the stale timer
       edge_seen[i] = 0;
       elapsed_times[i] = 0;
+      if (i < 2) ic_edge_age[i] = 0;                                   // 20009
     } else {
       elapsed_times[i] += delta_time;
+      if (i < 2 && ic_edge_age[i] < 0xFFFF0000u) ic_edge_age[i] += delta_time;   // 20009
+    }
+    if (i < 2) {                   // 20009: time since the last progress edge (bit 3)
+      uint32_t lim = timeouts[i] * T4_TICKS_PER_MS;
+      // 20009: the test of ic_prog_seen and the stale write run with interrupts
+      // held off, so a progress edge the ISR accepts in between is not overwritten as stale
+      IC_IRQ_HOLD();
+      if (ic_prog_seen[i]) { ic_prog_seen[i] = 0; ic_prog_age[i] = 0; }
+      else if (ic_prog_age[i] < 0xFFFF0000u) {
+        uint8_t was_fresh = (uint8_t)(ic_prog_age[i] <= lim);
+        ic_prog_age[i] += delta_time;
+        // once, when it passes the stale timeout: no reading until the next progress
+        // edge, which then only restarts the interval (ic_edge_accept)
+        if (was_fresh && ic_prog_age[i] > lim && ic_dir_glitch_tol) periods[i] = UINT_MAX - 1;
+      }
+      IC_IRQ_RELEASE();
     }
     // NB: be consistent in units of timer4 ticks
     if ((timeouts[i] * T4_TICKS_PER_MS) < elapsed_times[i]) {

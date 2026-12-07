@@ -29,6 +29,24 @@ i2c2j_t i2c2j;
 
 static uint8_t sat_inc8(uint8_t v) { return v < 255u ? (uint8_t)(v + 1u) : v; }
 static uint8_t sat_inc7(uint8_t v) { return v < 127u ? (uint8_t)(v + 1u) : v; }
+static uint16_t inc15(uint16_t v) { return (uint16_t)((v + 1u) & 0x7FFFu); }
+
+/* 20009: set by a collision at START; the bus is cleared once the
+ * aborting STOP is done (job_finish) */
+static uint8_t clear_after_abort;
+
+/* bus clear (9 clocks + STOP, module re-initialised).  The chip may have
+ * missed a write: re-assert the fan mode next time (the profile registers
+ * stay: a missed write there is retried because prog[] is only updated on
+ * success). */
+static void bus_clear(void)
+{
+  i2c2j.last_rec = i2c2_hal_recover();
+  i2c2j.recoveries = inc15(i2c2j.recoveries);
+  i2c2j.chip_mode = I2C2J_CHIP_UNKNOWN;
+  i2c2j.manual_preloaded = 0;
+  i2c2j.consec_fail = 0;
+}
 
 void i2c2j_init(void)
 {
@@ -36,6 +54,9 @@ void i2c2j_init(void)
   uint8_t *p = (uint8_t *)&i2c2j;
   for (i = 0; i < sizeof(i2c2j); i++) p[i] = 0;
   i2c2j.chip_mode = I2C2J_CHIP_UNKNOWN;
+  i2c2j.bat_method = I2C2J_BAT_RS;     /* 20009: SMBus repeated START first */
+  i2c2j.lines = I2C2J_LINE_SDA | I2C2J_LINE_SCL;
+  clear_after_abort = 0;
   /* what FANCtrlIni programmed */
   i2c2j_set_profile(I2C2J_FAN_T_START, I2C2J_FAN_T_FULL);
   i2c2j.prog[0] = i2c2j.prog[1] = i2c2j.t_start;
@@ -56,6 +77,7 @@ void i2c2j_set_profile(uint8_t t_start, uint8_t t_full)
 void i2c2j_tick_ms(void)
 {
   i2c2j.ms++;
+  if (i2c2j.fan_age_ms < 0xFFFFu) i2c2j.fan_age_ms++;   /* 20009 */
 }
 
 static uint8_t temp_ok(uint8_t k)
@@ -161,15 +183,37 @@ static void job_finish(uint8_t ok)
   i2c2j.running = 0;
   if (!ok) {
     if (i2c2j.job == I2C2J_JOB_FAN_CTRL) i2c2j.fan_urgent = 0;   /* retried in its normal slot */
+    /* 20009 */
+    if (i2c2j.job == I2C2J_JOB_BAT_A && ++i2c2j.bat_fail_run >= I2C2J_BAT_SWITCH) {
+      i2c2j.bat_method = i2c2j.bat_method == I2C2J_BAT_RS ? I2C2J_BAT_STOPSTART : I2C2J_BAT_RS;
+      i2c2j.bat_fail_run = 0;
+      i2c2j.bat_switches = sat_inc8(i2c2j.bat_switches);
+    }
+    if (clear_after_abort) {
+      clear_after_abort = 0;
+      i2c2j.clears_coll = inc15(i2c2j.clears_coll);
+      bus_clear();
+    } else if (++i2c2j.consec_fail >= I2C2J_CONSEC_CLEAR) {
+      i2c2j.clears_consec = inc15(i2c2j.clears_consec);
+      bus_clear();
+    }
     return;
   }
+  i2c2j.consec_fail = 0;
+  if (i2c2j.addr == I2C2J_FAN_ADDR) i2c2j.fan_age_ms = 0;
+  if (i2c2j.job == I2C2J_JOB_BAT_A) i2c2j.bat_fail_run = 0;
   i2c2j.done = (uint16_t)((i2c2j.done + 1u) & 0x7FFFu);
   switch (i2c2j.job) {
     case I2C2J_JOB_TEMP1: i2c2j.temp[0] = i2c2j.b0; break;
     case I2C2J_JOB_TEMP2: i2c2j.temp[1] = i2c2j.b0; break;
     case I2C2J_JOB_FAN_DUTY:
-      i2c2j.duty_now = i2c2j.b0;
-      if (i2c2j.chip_mode == I2C2J_CHIP_AUTO) i2c2j.duty_auto = i2c2j.b0;
+      if (i2c2j.reg == I2C2J_FAN_REG_TACH1) {   /* 20009 */
+        i2c2j.tach = i2c2j.b0;
+        i2c2j.tach_new = 1;
+      } else {
+        i2c2j.duty_now = i2c2j.b0;
+        if (i2c2j.chip_mode == I2C2J_CHIP_AUTO) i2c2j.duty_auto = i2c2j.b0;
+      }
       break;
     case I2C2J_JOB_BAT_A:
       i2c2j.bat_a_soc = (uint16_t)i2c2j.b0 | ((uint16_t)i2c2j.b1 << 8);
@@ -183,6 +227,7 @@ static void job_error(void)        /* NACK or collision: release the bus, then f
 {
   i2c2j_count_t *c = &i2c2j.cnt[i2c2j.job];
   c->errors = sat_inc8(c->errors);
+  i2c2j.err_total = inc15(i2c2j.err_total);   /* 20009 */
   c->valid = 0;
   i2c2_hal_stop();
   i2c2j.step = S_ABORT;
@@ -193,14 +238,11 @@ static void job_timeout(void)
 {
   i2c2j_count_t *c = &i2c2j.cnt[i2c2j.job];
   c->timeouts = sat_inc7(c->timeouts);   /* reg hi byte stays < 0x80 */
-  i2c2_hal_recover();
-  i2c2j.recoveries = (uint16_t)((i2c2j.recoveries + 1u) & 0x7FFFu);
-  /* the chip may have missed a write: re-assert the fan mode next time
-   * (the profile registers stay: a missed write there is retried because
-   * prog[] is only updated on success) */
-  i2c2j.chip_mode = I2C2J_CHIP_UNKNOWN;
-  i2c2j.manual_preloaded = 0;
+  i2c2j.to_total = inc15(i2c2j.to_total);   /* 20009 */
+  clear_after_abort = 0;
+  bus_clear();
   job_finish(0);
+  i2c2j.consec_fail = 0;     /* the clear above already answered this failure */
 }
 
 static void go(uint8_t s)
@@ -229,6 +271,11 @@ static uint8_t job_start(void)
       i2c2j.addr = I2C2J_FAN_ADDR;
       i2c2j.reg = j == I2C2J_JOB_TEMP1 ? I2C2J_FAN_REG_TEMP1 :
                   j == I2C2J_JOB_TEMP2 ? I2C2J_FAN_REG_TEMP2 : I2C2J_FAN_REG_DUTY_NOW;
+      /* 20009: every other FAN_DUTY slot reads the fan tach instead */
+      if (j == I2C2J_JOB_FAN_DUTY) {
+        if (i2c2j.fan_alt) i2c2j.reg = I2C2J_FAN_REG_TACH1;
+        i2c2j.fan_alt = (uint8_t)!i2c2j.fan_alt;
+      }
       i2c2j.kind = K_RD8;
     }
     i2c2j.job = j;
@@ -250,6 +297,8 @@ void i2c2j_poll(void)
   }
 
   if (i2c2j.step != S_WAIT_BUS && i2c2j.step != S_ABORT && i2c2_hal_collision()) {
+    /* 20009: lost arbitration / bus busy at a (repeated) START: clear the bus after the abort */
+    if (i2c2j.step == S_START || i2c2j.step == S_START_R) clear_after_abort = 1;
     job_error();
     return;
   }
@@ -260,7 +309,12 @@ void i2c2j_poll(void)
 
   switch (i2c2j.step) {
     case S_WAIT_BUS:
-      if (i2c2_hal_idle()) { i2c2_hal_start(); go(S_START); }
+      if (i2c2_hal_idle()) {
+        /* 20009: START only with both lines high; a held line ends in the step timeout (bus clear) */
+        i2c2j.lines = i2c2_hal_lines();
+        if (i2c2j.lines == (I2C2J_LINE_SDA | I2C2J_LINE_SCL)) { i2c2_hal_start(); go(S_START); }
+        else i2c2j.lines_low_seen = 1;
+      }
       break;
     case S_START:
       if (!i2c2_hal_sen_busy()) { i2c2_hal_tx((uint8_t)(i2c2j.addr << 1)); go(S_ADDR_W); }
@@ -275,7 +329,10 @@ void i2c2j_poll(void)
       if (i2c2_hal_tx_busy()) break;
       if (i2c2_hal_nack()) { job_error(); break; }
       if (i2c2j.kind == K_WR8) { i2c2_hal_tx(i2c2j.wdata); go(S_DATA); }
-      else { i2c2_hal_stop(); go(S_PTR_STOP); }  /* STOP + START, as the I2C3 battery-B read that works */
+      else if (i2c2j.job == I2C2J_JOB_BAT_A && i2c2j.bat_method == I2C2J_BAT_RS) {
+        i2c2_hal_restart(); go(S_START_R);     /* 20009: SMBus Read Word, repeated START */
+      }
+      else { i2c2_hal_stop(); go(S_PTR_STOP); }  /* STOP + START (the fan chip; battery A fallback) */
       break;
     case S_DATA:
       if (i2c2_hal_tx_busy()) break;
@@ -287,7 +344,7 @@ void i2c2j_poll(void)
       if (!i2c2_hal_pen_busy() && i2c2_hal_idle()) { i2c2_hal_start(); go(S_START_R); }
       break;
     case S_START_R:
-      if (!i2c2_hal_sen_busy()) { i2c2_hal_tx((uint8_t)((i2c2j.addr << 1) | 1u)); go(S_ADDR_R); }
+      if (!i2c2_hal_sen_busy() && !i2c2_hal_rsen_busy()) { i2c2_hal_tx((uint8_t)((i2c2j.addr << 1) | 1u)); go(S_ADDR_R); }
       break;
     case S_ADDR_R:
       if (i2c2_hal_tx_busy()) break;
@@ -347,4 +404,28 @@ uint16_t i2c2j_fan_status(void)
   if (temp_ok(1)) s |= 0x08u;
   if (i2c2j.cnt[I2C2J_JOB_FAN_DUTY].valid) s |= 0x10u;
   return s;
+}
+
+/* 20009: reg 103.  bit 0 SDA high, bit 1 SCL high (at the last START
+ * attempt); bit 2 SDA still low after the last bus clear, bit 3 SCL held low
+ * at the last bus clear; bits 4..7 failed jobs in a row (sat 15); bit 8
+ * battery A uses repeated START; bit 9 fan chip lost (no success for
+ * I2C2J_FAN_LOST_MS); bit 10 a START was ever held off by a low line;
+ * bits 11..14 battery A method switches (sat 15). */
+uint16_t i2c2j_bus_status(void)
+{
+  uint16_t v = (uint16_t)(i2c2j.lines & 0x03u);
+  v |= (uint16_t)(i2c2j.last_rec & 0x03u) << 2;
+  v |= (uint16_t)(i2c2j.consec_fail > 15u ? 15u : i2c2j.consec_fail) << 4;
+  if (i2c2j.bat_method == I2C2J_BAT_RS) v |= 0x0100u;
+  if (i2c2j_fan_lost()) v |= 0x0200u;
+  if (i2c2j.lines_low_seen) v |= 0x0400u;
+  v |= (uint16_t)(i2c2j.bat_switches > 15u ? 15u : i2c2j.bat_switches) << 11;
+  return v;
+}
+
+uint8_t i2c2j_fan_lost(void)
+{
+  /* starts at 0 at init: "lost" also covers a chip never reached since boot (after 5 s) */
+  return i2c2j.fan_age_ms >= I2C2J_FAN_LOST_MS;
 }

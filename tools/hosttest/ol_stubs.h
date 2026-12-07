@@ -12,6 +12,8 @@
 #define HIGH_SPEED 0
 #define DECEL_AFTER_HIGH_SPEED 1
 #define FWP_OL_RAMP 23
+#define FWP_FLIP_RAMP 46   /* 2.0.9 */
+extern uint16_t ol_flip_zero_first;   /* 2.0.9 */
 extern uint8_t control_current_div;
 extern long MotorCurrentAD[3][SampleLength], RealTimeCurrent[3], Current4Control[3][8], ControlCurrent[3], TotalCurrent;
 extern int Current4ControlPointer[3], CurrentFBTimerExpired, CurrentFBTimerEnabled, OverCurrent;

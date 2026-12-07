@@ -13,6 +13,8 @@
 #include "fw_params.h"
 #include "boot_diag.h"   // 20005
 #include "i2c2_jobs.h"   // 20007
+#include "fan_boot.h"    // 20009
+#include "i2c_boot.h"    // 20009
 #include <math.h>
 
 #define XbeeTest
@@ -91,6 +93,7 @@ int BATRecoveryTimerCount=0;
 int closed_loop_control_timer_count = 0;
 int closed_loop_control_timer = 10;
 volatile uint16_t ol_ramp_ms = 0;	// 20007: 1 kHz time base of the open-loop ramp
+uint16_t ol_flip_zero_first = 0;	// 20009: flipper reversals sent to 0 first (reg 155)
 static uint8_t control_current_div = 0;	// 20007: ControlCurrent refresh every 4 ms
 int Xbee_FanSpeedTimerEnabled=False;
 int Xbee_FanSpeedTimerExipred=False;
@@ -246,6 +249,10 @@ unsigned int adc_test_reg = 0;
 	static uint8_t link_arm_count=0;
 	uint16_t link_uart_error_count=0;   // reg 94: OERR + FERR events (saturating)
 	uint16_t link_frame_reject_count=0; // reg 96: bad checksum / range / all-zero / timeout aborts (saturating)
+	// 20009: 1 = a reject was counted and no frame start (0xFD in the idle state) or good
+	// frame came since: stray bytes in the idle state belong to that incident and are not counted
+	// again (a development image counted each stray byte: +2..+7 per USB split, +1..+6 at a mid-frame boot)
+	static uint8_t link_stray_counted=0;
 	// 20005: armed 230 only requests the reset; the main loop executes it
 	// between passes, so it can never cut a DEE write, pack or save short.
 	volatile uint8_t link_reset_pending=0;
@@ -523,6 +530,7 @@ void Device_MotorController_Process()
  	int i;
  	long temp1,temp2;
 	static int overcurrent_counter = 0;
+	uint8_t injected;	// 20009: test-hook trip
   //check if software wants to calibrate flipper position
 	#ifndef XbeeTest
   if(REG_MOTOR_VELOCITY.flipper == 12345)
@@ -577,6 +585,7 @@ void Device_MotorController_Process()
  		// read-modify-write of PORTF also rewrote the flipper brake/coast latches
  		i2c2j_tick_ms();	// 20007: I2C2 job time base
  		ol_ramp_ms++;		// 20007: open-loop ramp time base
+		closed_loop_hook_tick_ms();	// 20009: test-hook unlock timer
  		//clear the flag
  		IFS0bits.T1IF=CLEAR;
  	 	//check LMotor,RMotor and Flipper
@@ -660,7 +669,8 @@ void Device_MotorController_Process()
 
 
 	//check if any timers are expired
-  if(closed_loop_control_timer_count >= closed_loop_control_timer)
+  // 20009: Timer1 ticks as before, or Timer4 time with CL_FLAGS bit 7
+  if(closed_loop_schedule(closed_loop_control_timer_count >= closed_loop_control_timer))
   {
     closed_loop_control_timer_count = 0;
     handle_closed_loop_control(OverCurrent);
@@ -904,10 +914,20 @@ void Device_MotorController_Process()
 		//set at 10A per side
 		// 20004: threshold is FWP_BAT_OC_TRIP (default 512, may only be lowered);
 		// reset level 2/3 of it (341 for 512, as before)
-		if( ((temp1 >> ShiftBits) >= (long)fwp_get(FWP_BAT_OC_TRIP)) || ( (temp2 >> ShiftBits) >= (long)fwp_get(FWP_BAT_OC_TRIP)))
+		// The counter counts every ms in which a side is at/over the level and is
+		// reset only in a ms in which both sides are under the level AND one of
+		// them is at or below 2/3 of it.  So it is NOT "10 consecutive ms": while
+		// both packs stay above 2/3 (a hard spin), separate spikes over the level
+		// add up until the 11th trips (docs/battery-overcurrent.md).  Kept as
+		// it is: a true "consecutive" rule would trip later, i.e. loosen the
+		// protection.  20009: the count is traced in reg 145, and an
+		// armed test injection (cmds 236/235) trips at once through this same path.
+		injected = closed_loop_hook_take();
+		if( injected || ((temp1 >> ShiftBits) >= (long)fwp_get(FWP_BAT_OC_TRIP)) || ( (temp2 >> ShiftBits) >= (long)fwp_get(FWP_BAT_OC_TRIP)))
 		{
 			//Cell_Ctrl(Cell_A,Cell_OFF);
  			//Cell_Ctrl(Cell_B,Cell_OFF);
+			if(injected && overcurrent_counter < 10) overcurrent_counter = 10;	// 20009: the ++ below makes it trip
 			overcurrent_counter++;
 			if(overcurrent_counter > 10)
 			{
@@ -934,6 +954,7 @@ void Device_MotorController_Process()
 		{
 			overcurrent_counter = 0;
 		}
+		closed_loop_note_oc_counter(overcurrent_counter);	// 20009: reg 145
  /*		if(REG_PWR_BAT_VOLTAGE.a<=BATVoltageLimit || REG_PWR_BAT_VOLTAGE.b<=BATVoltageLimit)//Battery voltage too low, turn off the power bus
  		{
  			Cell_Ctrl(Cell_A,Cell_OFF);
@@ -1593,6 +1614,15 @@ int speed_control_loop(unsigned char i, int desired_speed, int step)
 			motor_speed[i] = 0;
 			return 0;
 		}
+		// 20009: the flipper goes to duty 0 first on a sign change
+		// instead of ramping down through it at the ramp rate (at 248 duty/s a
+		// reversal from 500 kept pushing the old way for 2 s: the reversal
+		// overrun); then it ramps up in the new direction
+		if(i == 2 && ((desired_speed > 0 && motor_speed[i] < 0) || (desired_speed < 0 && motor_speed[i] > 0)))
+		{
+			motor_speed[i] = 0;
+			ol_flip_zero_first = (uint16_t)((ol_flip_zero_first + 1u) & 0x7FFFu);
+		}
 	
 		if(motor_speed[i] < desired_speed)
 		{
@@ -1625,7 +1655,7 @@ int speed_control_loop(unsigned char i, int desired_speed, int step)
 // 20007: open-loop ramp rates.  Drive: parameter OL_RAMP (duty/s, default
 // 660 = the measured rate of the old 1-duty-per-6-passes ramp).  Flipper:
 // the old ramp was 1 per 16 passes, i.e. 6/16 of the drive rate.
-#define OL_FLIPPER_RAMP_DUTY_PER_S 248u
+#define OL_FLIPPER_RAMP_DUTY_PER_S 248u	// 20009: now the default of parameter FLIP_RAMP (id 46)
 #define OL_RAMP_MAX_DT_MS 50u	// a stalled loop does not turn into one big step
 
 // duty steps due since the last call for a rate in duty/s; *acc keeps the
@@ -1687,7 +1717,7 @@ void USBInput()
     	if(ol_dt)
     	{
     		ol_step_drive = ol_ramp_steps(ol_dt, fwp_get(FWP_OL_RAMP), &ol_acc_drive);
-    		ol_step_flip = ol_ramp_steps(ol_dt, OL_FLIPPER_RAMP_DUTY_PER_S, &ol_acc_flip);
+    		ol_step_flip = ol_ramp_steps(ol_dt, fwp_get(FWP_FLIP_RAMP), &ol_acc_flip);	// 20009: was OL_FLIPPER_RAMP_DUTY_PER_S
     	}
 			#ifndef XbeeTest
     	 		Robot_Motor_TargetSpeedUSB[0]=speed_control_loop(0,REG_MOTOR_VELOCITY.left,ol_step_drive);
@@ -2238,97 +2268,44 @@ void I2C3ResigsterWrite(int8_t ICAddW, int8_t RegAdd, int8_t Data)
 
 // 20006: boot fan burst, in 2 x block_ms(250) steps (was 10)
 // 20007: 3 steps, ~2.4 s (each step is 2 x block_ms(250) = ~0.81 s real)
-#define FAN_BOOT_BURST_STEPS 3
+// 20009: fan_boot.c (docs/fan-and-i2c2.md):
+// bus clear, wait until the MAX6615 answers, every write ACK-checked, read
+// back and retried, bounded bus waits, burst FB_BURST_MS (~4.9 s real) only
+// once the chip took the duty, then the same automatic profile as before.
+// The burst was lost on a battery plug-in (cold start) on a test robot while it
+// was heard after a cmd-230 reset; status in reg 255 (fan_boot_register).
+
+static void fan_boot_poll(void)          // ~5 us between bus polls
+{
+  volatile unsigned int i;
+  for (i = 0; i < 10; i++) ;
+}
+
+static void fan_boot_delay(uint16_t ms)  // block_ms units, watchdog kept clear
+{
+  while (ms > 0)
+  {
+    uint16_t d = ms > 100 ? 100 : ms;
+    ClrWdt();
+    block_ms(d);
+    ms = (uint16_t)(ms - d);
+  }
+  ClrWdt();
+}
+
+static const fb_ops_t fan_boot_ops = { fan_boot_poll, fan_boot_delay };
+
+uint16_t fan_boot_register(void)         // reg 255
+{
+  return fan_boot_status() & 0x7FFFu;
+}
 
 void FANCtrlIni()
 {
-
-  unsigned int i;
-
-  block_ms(20);
   ClrWdt();
-
- 	//reset the IC
- 	writeI2C2Reg(FAN_CONTROLLER_ADDRESS,0x02,0b01011000);
-  block_ms(20);
+  REG_MOTOR_SIDE_FAN_SPEED = 48;
+  (void)fan_boot_run(&fan_boot_ops);
   ClrWdt();
-
- 	//auto fan speed control mode
- 	//writeI2C2Reg(FAN_CONTROLLER_ADDRESS,0x11,0b00111100);
-
-	//manufal fan speed control mode
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS,0x11,0x00);
-
-	block_ms(20);
-
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS,0x12,0);
-
-	block_ms(20);
-
-	//writeI2C2Reg(FAN_CONTROLLER_ADDRESS,0x13,0xff);
-
-	block_ms(20);
-
-	REG_MOTOR_SIDE_FAN_SPEED = 48;
-
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS,0x0B,240);
-  // 20006: full-speed fan burst 2 x 0.5 s (was 10 x, ~8 s real: block_ms runs
-  // ~1.6x slow at -O0). Nothing else waits on it; the bus is already up.
-  for(i=0;i<FAN_BOOT_BURST_STEPS;i++)
-  {
-  	ClrWdt();
-    block_ms(250);
-    ClrWdt();
-  	block_ms(250);
-  	ClrWdt();
-  }
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS,0x0B,0);
-
-	block_ms(20);
-	ClrWdt();
-
-	//FAN is now controlled by temperature profile...
-	uint8_t fan_lo_duty_cycle = (uint8_t)(FAN_MAX_DUTY * FAN_LO_DUTY_FACTOR);
-    writeI2C2Reg(FAN_CONTROLLER_ADDRESS, 0x07, fan_lo_duty_cycle);
-	block_ms(20);
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS, 0x08, fan_lo_duty_cycle);
-	block_ms(20);
-
-    uint8_t fan_hi_duty_cycle = (uint8_t)(FAN_MAX_DUTY * FAN_HI_DUTY_FACTOR);
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS, 0x09, fan_hi_duty_cycle);
-	block_ms(20);
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS, 0x0a, fan_hi_duty_cycle);
-	block_ms(20);
-
-	uint8_t fan_start_temp = (uint8_t)FAN_START_TEMP;
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS, 0x0F, fan_start_temp);
-	block_ms(20);
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS, 0x10, fan_start_temp);
-	block_ms(20);
-
-	// set fan update rate
-    uint8_t fan_duty_rate_of_change = 0b01001000;
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS, 0x12, fan_duty_rate_of_change);
-    block_ms(20);
-
-	// configure which temperature sensors to use
-    uint8_t fan_config =
-        0b00111100; // set both temperature inputs - it will use whichever is higher
-    writeI2C2Reg(FAN_CONTROLLER_ADDRESS, 0x11, fan_config);
-
-	float duty_cycle_step =
-        FAN_MAX_DUTY *
-        (FAN_HI_DUTY_FACTOR - FAN_LO_DUTY_FACTOR) /
-        (FAN_MAX_TEMP - FAN_START_TEMP) / 2;
-	duty_cycle_step = ceil(duty_cycle_step);
-	(duty_cycle_step > 255) ? duty_cycle_step = 255 : duty_cycle_step;
-	(duty_cycle_step < 0) ? duty_cycle_step = 0 : duty_cycle_step;
-    uint8_t duty_cycle_step_uint4 = (uint8_t)duty_cycle_step & 0xF;
-
-    uint8_t duty_cycle_step_sizes = duty_cycle_step_uint4 << 4 | duty_cycle_step_uint4;
-	writeI2C2Reg(FAN_CONTROLLER_ADDRESS, 0x13, duty_cycle_step_sizes);
-    block_ms(20);
-	
 }
 
 void TMPSensorICIni()
@@ -2349,23 +2326,37 @@ void I2C1Ini()
 
 }
 
-void I2C2Ini()
+// 20009: a bus clear (9 clocks + STOP) first, so a
+// slave left mid-byte by a reset lets go; SMBus input levels (I2C_SMBUS_LEVELS,
+// as the upstream rewrite); the idle wait after enabling is bounded.
+#if I2C_SMBUS_LEVELS
+#define I2C_LEVELS_FLAG I2C_SM_EN
+#else
+#define I2C_LEVELS_FLAG I2C_SM_DIS
+#endif
+static void i2c_wait_idle_bounded(const ib_bus_t *b)
 {
-	OpenI2C2(I2C_ON & I2C_IDLE_CON & I2C_CLK_HLD & I2C_IPMI_DIS & I2C_7BIT_ADD  
-                & I2C_SLW_DIS & I2C_SM_DIS & I2C_GCALL_DIS & I2C_STR_DIS 
-				& I2C_NACK, 0xff);
-
-	IdleI2C2();
+  unsigned int n;
+  for (n = 0; n < IB_PHASE_POLLS && !b->idle(); n++) b->poll();
 }
 
-void I2C3Ini()
+void I2C2Ini()
 {
-
-	OpenI2C3(I2C_ON & I2C_IDLE_CON & I2C_CLK_HLD & I2C_IPMI_DIS & I2C_7BIT_ADD  
-                & I2C_SLW_DIS & I2C_SM_DIS & I2C_GCALL_DIS & I2C_STR_DIS 
+	(void)ib_bus2.recover();
+	OpenI2C2(I2C_ON & I2C_IDLE_CON & I2C_CLK_HLD & I2C_IPMI_DIS & I2C_7BIT_ADD  
+                & I2C_SLW_DIS & I2C_LEVELS_FLAG & I2C_GCALL_DIS & I2C_STR_DIS 
 				& I2C_NACK, 0xff);
 
-	IdleI2C3();
+	i2c_wait_idle_bounded(&ib_bus2);
+}
+void I2C3Ini()
+{
+	(void)ib_bus3.recover();
+	OpenI2C3(I2C_ON & I2C_IDLE_CON & I2C_CLK_HLD & I2C_IPMI_DIS & I2C_7BIT_ADD  
+                & I2C_SLW_DIS & I2C_LEVELS_FLAG & I2C_GCALL_DIS & I2C_STR_DIS 
+				& I2C_NACK, 0xff);
+
+	i2c_wait_idle_bounded(&ib_bus3);
 
 }
 
@@ -2412,6 +2403,7 @@ void PWM1Ini(void)
 //set duty cycle for PWM channel 2
 void PWM1Duty(int Duty)
 {
+	Duty = closed_loop_thermal_limit(Duty);   // 20009: 1000 unless the thermal derate is on
 	OC1R = Duty*2;
 }
 //****************************************************
@@ -2433,6 +2425,7 @@ void PWM2Ini(void)
 //set duty cycle for PWM channel 2
 void PWM2Duty(int Duty)
 {
+	Duty = closed_loop_thermal_limit(Duty);   // 20009: 1000 unless the thermal derate is on
 	OC2R=Duty*2;
 }
 //****************************************************
@@ -3183,7 +3176,7 @@ void  Motor_ADC1Interrupt(void)
  				XbeeTest_UART_Buffer[1]=Xbee_Low_Speed_mode>>8;
 				XbeeTest_UART_Buffer[2]=Xbee_Low_Speed_mode;
  				break;
-			// ---- F6 identity / diagnostics registers (see 07_firmware_build_and_p0.md) ----
+			// ---- F6 identity / diagnostics registers (see docs/registers.md) ----
 			// 52..70 stay unimplemented (0x8000): the driver names them BATTERY_* (upstream master).
 			case 72:	// FW semver major (hi) / minor (lo)
 				XbeeTest_UART_Buffer[1]=FW_SEMVER_MAJOR;
@@ -3298,11 +3291,24 @@ void  Motor_U1TXInterrupt(void)
 static void link_count_reject(void)
 {
 	if(link_frame_reject_count<0xFFFF) link_frame_reject_count++;
+	link_stray_counted=1;     // the bytes up to the next frame start are this incident
 }
 
 static void link_count_uart_error(void)
 {
 	if(link_uart_error_count<0xFFFF) link_uart_error_count++;
+}
+
+// 20009 (code review): every reject path
+// (bad frame, inter-byte timeout, FERR/PERR byte, OERR flush) disarms the
+// 3-frame commands and cancels a 241/242/243 parameter write.  Before, only a
+// bad frame did: a 240 still fired across a timeout / FERR between its frames,
+// and two FERR-lost frames could splice two parameter writes.
+static void link_disarm(void)
+{
+	link_arm_count=0;
+	link_arm_cmd=0;
+	fwp_link_abort();
 }
 
 static void link_reset_parser(void)
@@ -3348,6 +3354,8 @@ static void link_handle_command(uint8_t cmd, uint8_t val, int motors_neutral)
 
 	// 20004: 241/242/243 parameter write sequence (any other frame cancels it)
 	fwp_link_frame(cmd,val,motors_neutral);
+	// 20009: battery-trip test hook (236 unlock / 235 inject, RAM only)
+	closed_loop_hook_frame(cmd,val,motors_neutral);
 
 	if(!armable || !motors_neutral)
 	{
@@ -3409,6 +3417,21 @@ static void link_rx_byte(uint8_t b)
 		{
 			XbeeTest_BufferArrayPointer=0;
 			XbeeTest_State=XbeeTest_StateProcessing;
+			link_stray_counted=0;     // a new frame starts a new incident
+		}
+		else
+		{
+			// 20009: the host writes whole 7-byte
+			// frames back to back (librover pack_command), so any other byte here
+			// is the rest of a frame whose 0xFD was lost without a UART error:
+			// disarm the 3-frame commands and cancel a parameter write, as the
+			// other reject paths do (a 240 could fire / a 242/243 write splice
+			// across such a frame).  Reg 96 counts one reject per incident
+			// (a run of stray bytes, or the tail of a frame whose start was already
+			// counted, e.g. by the inter-byte timeout), not one per byte; every stray
+			// byte still disarms
+			if(!link_stray_counted) link_count_reject();
+			link_disarm();
 		}
 		return;
 	}
@@ -3433,6 +3456,7 @@ static void link_rx_byte(uint8_t b)
 		// longer cancel out (kept non-negative, compared with != only)
 		Xbee_gNewData=(Xbee_gNewData+1)&0x7FFF;
 		link_reset_parser();
+		link_stray_counted=0;
 		return;
 	}
 
@@ -3440,9 +3464,7 @@ static void link_rx_byte(uint8_t b)
 	// bytes we probably locked onto the wrong 0xFD: restart the frame right
 	// after the first such byte instead of waiting for the next 0xFD.
 	link_count_reject();
-	link_arm_count=0;
-	link_arm_cmd=0;
-	fwp_link_abort();   // 20004: a bad frame also cancels a parameter write
+	link_disarm();      // 20004: a bad frame also cancels a parameter write (20009: link_disarm)
 	for(k=0;k<XbeeTest_BufferLength;k++)
 	{
 		if(XbeeTest_Buffer[k]==Xbee_StartBit) break;
@@ -3484,6 +3506,7 @@ void Motor_U1RXInterrupt(void)
 		U1STAbits.OERR=0;
 		link_count_uart_error();
 		if(XbeeTest_State!=XbeeTest_StateIdle) link_count_reject();
+		link_disarm();             // bytes were lost (a whole frame may be among them)
 		link_reset_parser();
 		return;
 	}
@@ -3498,6 +3521,7 @@ void Motor_U1RXInterrupt(void)
 			XbeeTest_Temp=U1RXREG;     // discard the damaged byte
 			link_count_uart_error();
 			if(XbeeTest_State!=XbeeTest_StateIdle) link_count_reject();
+			link_disarm();             // even between frames (it may have been a 0xFD)
 			link_reset_parser();
 			continue;
 		}
@@ -3511,6 +3535,7 @@ void Motor_U1RXInterrupt(void)
 		   (uint16_t)(now-link_last_byte_tick)>LINK_INTERBYTE_TIMEOUT_T4)
 		{
 			link_count_reject();
+			link_disarm();
 			link_reset_parser();
 		}
 		link_last_byte_tick=now;
@@ -3930,6 +3955,26 @@ void turn_on_power_bus_hybrid_method(void)
 
 }
 
+// 20009: one bounded "Device Name" block read (SMBus 0x21, 10 bytes:
+// length + 9 characters) into out[] in the layout readI2Cx_Block() gave
+// (characters from out[0], 'e' filler, out[18] = 'x'); a failed read clears
+// that bus before the next round.
+static void pb_read_name(const ib_bus_t *bus, uint8_t k, unsigned char *out)
+{
+  uint8_t i;
+  pb_diag.st[k] = ib_read_block(bus, 0x0b, 0x21, 10, pb_diag.raw[k]);
+  for (i = 0; i < 20; i++) out[i] = 'e';
+  for (i = 0; i < 9; i++) out[i] = pb_diag.raw[k][i + 1u];
+  out[18] = 'x';
+  if (pb_diag.st[k] != IB_OK) (void)bus->recover();
+}
+
+static void pb_note_match(uint8_t path, unsigned char *name, unsigned char n, unsigned char *a, unsigned char *b)
+{
+  pb_diag.path = path;
+  pb_diag.matched = (uint8_t)((check_string_match(name, a, n) ? 1u : 0u) | (check_string_match(name, b, n) ? 2u : 0u));
+}
+
 void handle_power_bus(void)
 {
 
@@ -3951,6 +3996,7 @@ void handle_power_bus(void)
     // if the power bus is already active (like the bootloader did it)
     // then nothing to do here.
     if (Cell_A_MOS && Cell_B_MOS) {
+        pb_diag.path = PB_PATH_ALREADY;   // 20009
         return;
     }
 
@@ -3958,22 +4004,32 @@ void handle_power_bus(void)
     // _EXTR = "our reset pin was hit"
     // If the system is "warm", we can just switch the power bus back on.
     // 20006: latched RCON (boot_record_cause), so POR/EXTR mean this boot
-    if (!(boot_rcon & (BD_RCON_POR | BD_RCON_EXTR))) {
+ if (!(boot_rcon & (BD_RCON_POR | BD_RCON_EXTR))) {
+        pb_diag.path = PB_PATH_WARM;      // 20009
         turn_on_power_bus_immediate();
         return;
     }
+
+  // 20009: both buses cleared once (a gauge may
+  // hold SDA from before the reset), then bounded reads with a status, a bus
+  // clear before a retry on a bus that failed, the bytes kept for regs 111..129
+  pb_diag.st[0] = pb_diag.st[1] = IB_NOTRUN;
+  (void)ib_bus2.recover();
+  (void)ib_bus3.recover();
 
   for(j=0;j<3;j++)
   {
 
     //Read "Device Name" from battery
-    readI2C2_Block(0x0b, 0x21, 10, battery_data1); 
-    readI2C3_Block(0x0b, 0x21, 10, battery_data2); 
+    pb_diag.tries = (uint8_t)(j + 1u);
+    pb_read_name(&ib_bus2, 0, battery_data1);
+    pb_read_name(&ib_bus3, 1, battery_data2);
   
     //If we're using the old battery (BB-2590)
     if( check_string_match(old_battery,battery_data1,7) || check_string_match(old_battery,battery_data2,7))
     {
       send_debug_uart_string("BATTERY:  BB-2590\r\n",19);
+      pb_note_match(PB_PATH_BB2590, old_battery, 7, battery_data1, battery_data2);
       block_ms(10);
       turn_on_power_bus_old_method();      
       return;
@@ -3984,6 +4040,7 @@ void handle_power_bus(void)
     if(check_string_match(new_battery,battery_data1,9) || check_string_match(new_battery,battery_data2,9))
     {
       send_debug_uart_string("BATTERY:  BT-70791B\r\n",21);
+      pb_note_match(PB_PATH_BT70791B, new_battery, 9, battery_data1, battery_data2);
       block_ms(10);
       turn_on_power_bus_new_method();
       return;
@@ -3993,6 +4050,7 @@ void handle_power_bus(void)
     if(check_string_match(BT70791_CK,battery_data1,9) || check_string_match(BT70791_CK,battery_data2,9))
     {
       send_debug_uart_string("BATTERY:  BT-70791C\r\n",21);
+      pb_note_match(PB_PATH_BT70791C, BT70791_CK, 9, battery_data1, battery_data2);
       block_ms(10);
       turn_on_power_bus_new_method();
       return;
@@ -4002,6 +4060,7 @@ void handle_power_bus(void)
     if(check_string_match(custom_matthews_battery,battery_data1,7) || check_string_match(custom_matthews_battery,battery_data2,7))
     {
       send_debug_uart_string("BATTERY:  ROBOTEX\r\n",19);
+      pb_note_match(PB_PATH_ROBOTEX, custom_matthews_battery, 7, battery_data1, battery_data2);
       block_ms(10);
       turn_on_power_bus_old_method();
       return;
@@ -4013,6 +4072,7 @@ void handle_power_bus(void)
   }  
 
     //if we're using an unknown battery
+    pb_diag.path = PB_PATH_UNKNOWN;   // 20009
     send_debug_uart_string("UNKNOWN BATTERY\r\n",17);
     block_ms(10);
     send_debug_uart_string((char *)battery_data1,20);
