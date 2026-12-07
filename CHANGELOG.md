@@ -14,6 +14,8 @@ the firmware's own code with gcc.
 - Reproducible Docker build (`build.sh`), release table (`release/builds.txt`), host tests and CI on this branch.
 - README with the source layout, build, flashing, protocol, changing the firmware safely and troubleshooting;
   design notes in `docs/`.
+- `docs/compare-2.0.0-to-2.0.9.md` (2.0.0 against 2.0.9 by area) and `docs/development-2.0.9.md` (how 2.0.9 was
+  developed and tested); README with the release table, release verification, rollback and ROS 2 driver notes.
 
 ## [2.0.9] - 2026-12-07 (BuildNO 20009)
 
@@ -172,7 +174,9 @@ detect 2.0.9 by BuildNO ≥ 20009 and layout 0x0130.
   paths and the USB parser; parameter migration (including the `CL_FLAGS` upgrade rule) with a save cut at every
   word. Fuzzing of the speed controller and of the serial parser found no violation.
 - Test robot: development images of this build were run on the jack and on concrete (turns in place at 0.1–0.7 rad/s,
-  repeated starts, the fan at cold start and after a reset).
+  repeated starts, the fan at cold start and after a reset), on a rubber mat, and in tape-measured distance,
+  straightness, stopping and turn tests. The release image passed identity, start-up, fan, closed-loop turns on
+  concrete and teleoperation. Details: [docs/development-2.0.9.md](docs/development-2.0.9.md).
 
 ### Open
 - After a real stall at 0.04–0.1 m/s the break-away can still read about 1.8 × the setpoint for about 0.3 s: the surge
@@ -181,7 +185,11 @@ detect 2.0.9 by BuildNO ≥ 20009 and layout 0x0130.
   setpoint on concrete; it still stick-slips, with smaller lurches than before.
 - A track held by hand from the start of a command and then let go can still run above the setpoint for up to about
   3 s (as without the release rules): during the start of a command the firmware cannot tell a hand's give from a
-  heavy track's partial slip, and cutting a heavy start makes it stall again.
+  heavy track's partial slip, and cutting a heavy start makes it stall again. On the jack, releases after hand holds
+  (also while running) peaked at 2.4–6.4 × the setpoint and stayed above 1.2 × for 3–4.8 s, longer than the model's
+  0.2 s.
+- On a high-grip rubber mat, break-away surges of about 1.8 × the setpoint at 0.06 m/s per side, single ones up to
+  about 8.5 × at 0.02 m/s.
 - The low-voltage and thermal thresholds are placeholders; the decoding of the motor driver fault outputs is not
   confirmed; the fan tach does not read on every board.
 - The 1 ms software timers (including the comms watchdog) run about 10 % slow while both sides drive in closed loop,
