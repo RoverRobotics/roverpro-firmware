@@ -20,6 +20,14 @@ robot) is kept as it was.
 > 1, 40 and 84, parameter layout check on register 102). With an older driver, track speed reads at half its value and
 > battery data is invalid. See [ROS 2 driver compatibility](#ros-2-driver-compatibility).
 
+## Upgrading
+
+**Coming from the public v1.0.9 or v2.0.0 releases?** Read
+[docs/upgrading-to-2.0.9.md](docs/upgrading-to-2.0.9.md) first. A PICkit flash erases the flipper angle offset (the
+only thing those builds store), so note the flipper's reference pose before flashing and recalibrate the flipper
+afterwards. Nothing else needs migrating. (The guide is based on the firmware sources and the release images; not
+yet confirmed on a robot.)
+
 ## What the firmware does
 
 - **Drive:** two track motors, open loop (track bytes = duty) or firmware closed loop (track bytes = speed setpoints;
@@ -36,6 +44,7 @@ robot) is kept as it was.
 
 ## Contents
 
+- [Upgrading](#upgrading)
 - [What the firmware does](#what-the-firmware-does)
 - [Releases](#releases)
 - [Repository layout](#repository-layout)
@@ -198,8 +207,10 @@ The hex is an application image linked for the bootypic layout; it also runs on 
 **PICkit (MPLAB IPE):** device PIC24FJ256GB106, board powered by the robot (not by the PICkit), load the hex,
 Program, then power-cycle the robot.
 
-**Bootloader (bootypic):** keeps the stored parameters and the flipper offset (the release notes rely on this for
-the parameter migration).
+**Bootloader (bootypic):** expected to keep the stored parameters and the flipper offset, because the board side
+erases only the pages the host tool asks for. **Not verified:** the host tool's behaviour has not been checked, so do
+not rely on it. Boards on 1.0.9 or 2.0.0 have no bootloader in their image; upgrade them with a PICkit
+([docs/upgrading-to-2.0.9.md](docs/upgrading-to-2.0.9.md)).
 
 > [!NOTE]
 > TODO (maintainers): step-by-step bootloader flashing instructions (host tool, port, how to enter the bootloader,
@@ -342,6 +353,7 @@ With that driver (`config/pro_config.yaml`):
 
 - [CHANGELOG.md](CHANGELOG.md): every build, the problems found, the evidence and the fix
 - [release/notes/](release/notes/): one release note per build, with its identity, driver needs and upgrade notes
+- [docs/upgrading-to-2.0.9.md](docs/upgrading-to-2.0.9.md): upgrading from 1.0.9 or 2.0.0, flipper recalibration
 - [docs/compare-2.0.0-to-2.0.9.md](docs/compare-2.0.0-to-2.0.9.md): what changed between 2.0.0 and 2.0.9, by area
 - [docs/development-2.0.9.md](docs/development-2.0.9.md): how 2.0.9 was developed, tested and measured
 - [docs/registers.md](docs/registers.md): register map and firmware identification
