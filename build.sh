@@ -60,14 +60,23 @@ docker_build() {
 
 crlf() { sed 's/$/\r/' "$1" > "$2"; }   # the shipped hex files are CRLF (built on Windows)
 
+# the source files of a trunk that are compiled with -mlarge-code: LARGE_CODE_FILES if set, else the
+# trunk's large_code.txt (one basename per line, # comments), else none
+large_code() {
+  if [[ -n "${LARGE_CODE_FILES:-}" ]]; then echo "$LARGE_CODE_FILES"
+  elif [[ -f "$1/large_code.txt" ]]; then sed 's/#.*//' "$1/large_code.txt" | tr -s ' \t\r\n' ' ' | sed 's/^ //; s/ $//'
+  fi
+}
+
 # build_release <src-dir> <semver> <date> <out-dir>: versioned build + manifest; prints the hex path
 build_release() {
-  local src=$1 semver=$2 date=$3 rel=$4 tmp
+  local src=$1 semver=$2 date=$3 rel=$4 tmp lc
   [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "date must be YYYY-MM-DD"
   tmp=$(mktemp -d -p "$WORK")
+  lc=$(large_code "$src/trunk")
   docker_build "$src" "$tmp" fw -e FW_GEN_VERSION=1 -e FW_SEMVER="$semver" -e FW_BUILD_DATE="$date" \
       -e FW_PIN_DATE="$(LC_ALL=C date -u -d "$date" '+%b %e %Y')" -e FW_PIN_TIME=00:00:00 \
-      -e LARGE_CODE_FILES="${LARGE_CODE_FILES:-}"
+      -e LARGE_CODE_FILES="$lc"
   local id="$tmp/fw.identity.txt" build_no name
   build_no=$(sed -n 's/^build_no=//p' "$id")
   mkdir -p "$rel"
@@ -88,6 +97,7 @@ build_release() {
     echo "warnings=$(grep -c 'warning:' "$tmp/fw.build.log" || true)"
     echo "toolchain=$(cat "$tmp/fw.toolchain.txt")"
     echo "plib_i2c=machine code of the shipped 20002 image (tools/shipped_plib_i2c_shim.s)"
+    [[ -z "$lc" ]] || echo "large_code=$lc"
     echo "linker_script=bootypic cd7ba534 devices/pic24fj256gb106/p24FJ256GB106_app.gld"
   } > "$rel/$name.manifest.txt"
   rm -rf "$tmp"
@@ -175,13 +185,16 @@ cmd_verify_all() {
 }
 
 cmd_hexcheck() {
-  local hex=${1:?usage: ./build.sh hexcheck out/firmware-NNNNN.hex} elf no tmp
+  local hex=${1:?usage: ./build.sh hexcheck out/firmware-NNNNN.hex} elf no tmp layout
   elf="${hex%.hex}.elf"; [[ -f "$elf" ]] || die "$elf not found"
   no=$(basename "$hex" .hex); no=${no#firmware-}
+  case "$no" in   # the parameter layout word (register 102) of each BuildNO
+    20007) layout=0x0120;; 20008) layout=0x012E;; 20009) layout=0x0130;; *) layout=0x012E;;
+  esac
   tmp=$(mktemp -d -p "$WORK")
   cp "$elf" "$tmp/fw.elf"
   docker run --rm --network none -u "$(id -u):$(id -g)" -v "$tmp:/w" "$IMG" sh -c 'xc16-nm -n -S /w/fw.elf > /w/fw.nmS'
-  python3 -I "$HERE/tools/hexcheck.py" "$hex" "$tmp/fw.nmS" "$no"
+  HEXCHECK_LAYOUT=${HEXCHECK_LAYOUT:-$layout} python3 -I "$HERE/tools/hexcheck.py" "$hex" "$tmp/fw.nmS" "$no"
 }
 
 case "${1:-}" in

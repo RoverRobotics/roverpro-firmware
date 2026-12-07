@@ -214,7 +214,8 @@ switches the bridges off (with the back-off described in [docs/battery-overcurre
 5. **Mind the limits of the chip:**
    - The code is built at `-O0` with the small code model: calls and branches reach ±32 K words. When the image
      grows, the link fails (never silently) with a relocation error; `tools/branchscan.py` shows the tightest branches.
-     Files whose calls go out of range can be compiled with `-mlarge-code` (`LARGE_CODE_FILES`).
+     Files whose calls go out of range are compiled with `-mlarge-code`: list their names in the trunk's
+     `large_code.txt` (the build reads it; 2.0.9 is the first build that needs it).
    - The main loop and the 1 kHz tick must stay short: the motor control loop runs every 10 ms on a polled tick, and
      a long pass delays it (register 134 shows the longest loop interval).
    - Data EEPROM: every full parameter save costs flash wear; the table keeps a layout word and a CRC. When you add
